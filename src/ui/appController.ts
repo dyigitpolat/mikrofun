@@ -29,6 +29,7 @@ import {
   containsKanji,
   enrichLyricsTrackWithJapaneseRomaji,
   isCtcModelCached,
+  isSameSong,
   lookupLyrics,
   rerankCandidatesForVideoDuration,
   type CtcAlignProgress,
@@ -604,6 +605,7 @@ export class KaraokeAppController {
           : lyrics;
       this.applyLyricsTrack(track, trackShouldAutoRomanize(track, metadata.language));
       if (isLateFind) {
+        this.lyricsConfirmedByUser = confidence === 'high';
         this.refreshFastModeBarsForLyrics(track);
         void this.persistActiveTrackLyrics(track);
       }
@@ -635,7 +637,7 @@ export class KaraokeAppController {
     saveSongLyricOffsetMs(this.activeSongMetadata?.id, 0);
     this.syncLyricOffsetUi();
 
-    let chosenTrack = candidate.track;
+    let chosenTrack: LyricsTrack = { ...candidate.track, confirmedByUser: true };
     if (!chosenTrack.isSynced && chosenTrack.plainLyrics.trim()) {
       const vocal = this.getActiveVocalMono16k();
       if (vocal && vocal.samples.length > 0) {
@@ -647,7 +649,7 @@ export class KaraokeAppController {
           vocal.sampleRate,
           durationSec,
         );
-        chosenTrack = { ...autoSynced, lrclibId: candidate.id };
+        chosenTrack = { ...autoSynced, lrclibId: candidate.id, confirmedByUser: true };
       } else {
         this.pendingPlainLyrics = chosenTrack.plainLyrics.trim();
         this.songImport.setPendingPlainLyrics(this.pendingPlainLyrics);
@@ -764,13 +766,23 @@ export class KaraokeAppController {
     if (!Number.isFinite(songDurationSec) || songDurationSec <= 0) return;
     this.knownSongDurationSec = songDurationSec;
 
-    if (!this.activeLyricsTrack) return;
+    const current = this.activeLyricsTrack;
+    if (!current) return;
 
-    if (!this.lyricsConfirmedByUser && this.activeLyricCandidates.length > 1) {
-      const reranked = rerankCandidatesForVideoDuration(this.activeLyricCandidates, songDurationSec);
-      this.activeLyricCandidates = reranked;
-      const best = reranked[0];
-      if (best && best.id !== this.activeLyricsTrack.lrclibId) {
+    if (
+      hasLyricText(current) &&
+      !this.lyricsConfirmedByUser &&
+      this.activeLyricCandidates.length > 1
+    ) {
+      // Another version of the same song may fit better; another artist's song never does.
+      const versions = this.activeLyricCandidates.filter((candidate) =>
+        isSameSong(
+          { artist: current.matchedArtist ?? '', title: current.matchedTitle ?? '' },
+          { artist: candidate.artistName, title: candidate.trackName },
+        ),
+      );
+      const best = rerankCandidatesForVideoDuration(versions, songDurationSec)[0];
+      if (best && best.id !== current.lrclibId) {
         const currentDelta =
           this.activeLyricDurationSec !== undefined && this.activeLyricDurationSec > 0
             ? Math.abs(songDurationSec - this.activeLyricDurationSec)
@@ -801,7 +813,7 @@ export class KaraokeAppController {
     }
 
     const check = checkLyricsDurationMatch(
-      this.activeLyricsTrack,
+      this.activeLyricsTrack ?? current,
       this.activeLyricDurationSec,
       songDurationSec,
       LYRIC_DURATION_MISMATCH_THRESHOLD_SEC,
@@ -1009,7 +1021,10 @@ export class KaraokeAppController {
     const needsReview =
       !this.lyricsConfirmedByUser &&
       (this.activeLyricConfidence === 'ambiguous' || this.activeLyricDurationMismatchReason !== null);
-    setLyricsConfirmPromptVisible(this.refs, needsReview, this.activeLyricDurationMismatchReason);
+    const reason = hasLyricText(this.activeLyricsTrack)
+      ? this.activeLyricDurationMismatchReason
+      : 'Not sure which song this is — choose the right lyrics or paste your own?';
+    setLyricsConfirmPromptVisible(this.refs, needsReview, reason);
     updateTrackLyricsPill(this.refs, this.hasLoadedLyrics, needsReview);
   }
 
@@ -1503,6 +1518,11 @@ export class KaraokeAppController {
         this.activeLyricDurationMismatchReason = null;
         setLyricsConfirmPromptVisible(this.refs, false);
         updateTrackLyricsPill(this.refs, this.hasLoadedLyrics, false);
+        if (hasLyricText(this.activeLyricsTrack)) {
+          this.activeLyricsTrack = { ...this.activeLyricsTrack, confirmedByUser: true };
+          if (this.importSnapshot.active) this.songImport.setManualLyricsOverride(this.activeLyricsTrack);
+          void this.persistActiveTrackLyrics(this.activeLyricsTrack);
+        }
       },
       onImportFinishEarly: () => this.songImport.finishEarly(),
       onImportCancel: () => {

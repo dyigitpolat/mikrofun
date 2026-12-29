@@ -5,6 +5,8 @@ import {
   cleanYouTubeTitle,
   createManualLyricsTrack,
   detectScriptLanguageHint,
+  fetchLyricsIdentity,
+  isSameSong,
   lookupLyrics,
 } from '../lyrics';
 import type {
@@ -20,6 +22,8 @@ export interface ResolvedMetadataAndLyrics {
   readonly lyrics: LyricsTrack;
   readonly lyricConfidence: LyricMatchConfidence;
   readonly lyricCandidates: readonly LyricMatchCandidate[];
+  /** True when the lyrics service could not be reached, so nothing was found *yet*. */
+  readonly incomplete: boolean;
 }
 
 /** Turn a file name into a human title: no extension, video ID, underscores, or track number. */
@@ -91,5 +95,23 @@ export async function resolveSongLyrics(
     lyrics,
     lyricConfidence: useOwn ? 'high' : online.confidence,
     lyricCandidates: online.candidates,
+    incomplete: !useOwn && online.incomplete === true,
   };
+}
+
+/** Whether automatically matched lyrics are filed under a different song than `metadata`. */
+export async function isFromAnotherSong(metadata: SongMetadata, lyrics: LyricsTrack): Promise<boolean> {
+  if (lyrics.source !== 'lrclib' || lyrics.confirmedByUser || lyrics.lrclibId === undefined) {
+    return false;
+  }
+  try {
+    // Lyrics saved before the artist and title were recorded have to be looked up by ID.
+    const matched =
+      lyrics.matchedTitle !== undefined
+        ? { artist: lyrics.matchedArtist ?? '', title: lyrics.matchedTitle }
+        : await fetchLyricsIdentity(lyrics.lrclibId);
+    return matched !== null && !isSameSong(metadata, matched);
+  } catch {
+    return false;
+  }
 }

@@ -188,6 +188,11 @@ export interface LyricsTrack {
   readonly source: LyricsSource;
   /** Optional upstream LRCLIB record ID. */
   readonly lrclibId?: number;
+  /** Artist and title of that record, to notice lyrics that belong to another song. */
+  readonly matchedArtist?: string;
+  readonly matchedTitle?: string;
+  /** True when the user picked or approved these lyrics, so they are never second-guessed. */
+  readonly confirmedByUser?: boolean;
   /** True when `lines` contain valid karaoke timestamps. */
   readonly isSynced: boolean;
   /** True when at least one line carries word-level timestamps. */
@@ -259,6 +264,8 @@ export interface LookupResult {
   readonly matchStrategy: string;
   /** Match confidence level (`high`, `ambiguous`, or `none`). */
   readonly confidence: LyricMatchConfidence;
+  /** True when the service could not be reached for part of the search, so it is worth retrying. */
+  readonly incomplete?: boolean;
   /** Up to 5 deduplicated, ranked lyric-bearing candidates (winner first). */
   readonly candidates: readonly LyricMatchCandidate[];
   /** Intro offset in milliseconds fetched from SponsorBlock `music_offtopic` (0 if none). */

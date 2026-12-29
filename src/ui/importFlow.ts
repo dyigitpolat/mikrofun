@@ -55,7 +55,12 @@ import type {
   SongMetadata,
 } from '../types/karaoke';
 import { formatTime } from './formatters';
-import { buildUploadedSongMetadata, hasLyricText, resolveSongLyrics } from './songLookup';
+import {
+  buildUploadedSongMetadata,
+  hasLyricText,
+  isFromAnotherSong,
+  resolveSongLyrics,
+} from './songLookup';
 import {
   describeImportMessage,
   resolveImportStageStep,
@@ -401,9 +406,31 @@ export class SongImportController {
       modelId,
       cached.video ?? null,
     );
-    if (!hasLyricText(cached.lyrics)) {
-      void this.findLyrics({ ...metadata, durationSec: metadata.fullDurationSec ?? durationSec }, mySession);
+    const wholeSong = { ...metadata, durationSec: metadata.fullDurationSec ?? durationSec };
+    if (hasLyricText(cached.lyrics)) {
+      void this.replaceWrongLyrics(wholeSong, cached.lyrics, mySession);
+    } else {
+      void this.findLyrics(wholeSong, mySession);
     }
+  }
+
+  /** Earlier versions could save another artist's lyrics with a song; swap those for the right ones. */
+  private async replaceWrongLyrics(
+    metadata: SongMetadata,
+    saved: LyricsTrack,
+    mySession: number,
+  ): Promise<void> {
+    if (!(await isFromAnotherSong(metadata, saved))) return;
+    const found = await resolveSongLyrics(metadata).catch(() => null);
+    if (mySession !== this.sessionSeq || !found || !hasLyricText(found.lyrics)) return;
+    if (await isFromAnotherSong(metadata, found.lyrics)) return;
+    this.callbacks.onMetadataAndLyrics(
+      found.metadata,
+      found.lyrics,
+      found.lyricConfidence,
+      found.lyricCandidates,
+    );
+    this.callbacks.onToast('The saved lyrics belonged to another song, so they were replaced.', 'info');
   }
 
   /** Look up lyrics in the background; resolves once they arrive, fail, or take too long. */
@@ -426,6 +453,12 @@ export class SongImportController {
           resolved.lyricConfidence,
           resolved.lyricCandidates,
         );
+        if (resolved.incomplete && !hasLyricText(effectiveLyrics)) {
+          this.callbacks.onToast(
+            "Couldn't reach the lyrics service. Reopen this song from Saved to try again.",
+            'warning',
+          );
+        }
       })
       .catch(() => undefined)
       .then(() => {

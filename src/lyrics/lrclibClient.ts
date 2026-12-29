@@ -263,20 +263,26 @@ function normalizeSearchQuery(text: string): string {
   return text.replace(/[-–—]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+/** Search for the artist's song, or (`title`) for any artist's song of that name. */
+type SearchScope = 'song' | 'title';
+
 async function searchLrclibCandidates(
   endpoint: '/api/v2/search' | '/api/search',
   artist: string,
   title: string,
+  scope: SearchScope,
   fetchFn: FetchLike,
 ): Promise<{ candidates: LrclibCandidateRecord[]; titleOnlyFallback: boolean }> {
-  const structured =
-    (await lrclibGetJson<LrclibCandidateRecord[]>(
-      endpoint,
-      { track_name: title || undefined, artist_name: artist || undefined },
-      fetchFn,
-    )) ?? [];
-  if (structured.length > 0) {
-    return { candidates: structured, titleOnlyFallback: !artist };
+  if (scope === 'song') {
+    const structured =
+      (await lrclibGetJson<LrclibCandidateRecord[]>(
+        endpoint,
+        { track_name: title || undefined, artist_name: artist || undefined },
+        fetchFn,
+      )) ?? [];
+    if (structured.length > 0) {
+      return { candidates: structured, titleOnlyFallback: !artist };
+    }
   }
 
   const normTitle = normalizeSearchQuery(title);
@@ -295,16 +301,11 @@ async function searchLrclibCandidates(
     attempts.push({ q: trimmed, titleOnly });
   };
 
-  if (artist && title) {
+  if (scope === 'song' && artist) {
     addAttempt(normCombined, false);
-  }
-  if (normTitle) {
-    addAttempt(normTitle, true);
-  }
-  if (artist && title && foldedCombined) {
     addAttempt(foldedCombined, false);
-  }
-  if (foldedTitle) {
+  } else {
+    addAttempt(normTitle, true);
     addAttempt(foldedTitle, true);
   }
 
@@ -317,6 +318,42 @@ async function searchLrclibCandidates(
   }
 
   return { candidates: [], titleOnlyFallback: false };
+}
+
+const RETRY_DELAYS_MS = [400, 1200] as const;
+const MAX_RETRY_AFTER_MS = 3000;
+/** Requests that may fail for good before the rest are not worth retrying. */
+const FAILURES_BEFORE_GIVING_UP = 2;
+
+/**
+ * Wrap `fetchFn` to retry when the service is busy or the connection drops. Without this a refused
+ * request looks like "no such song", and the search moves on to worse guesses.
+ */
+function withRetries(fetchFn: FetchLike): FetchLike {
+  let failures = 0;
+  return async (input, init) => {
+    for (let attempt = 0; ; attempt++) {
+      const delayMs = failures < FAILURES_BEFORE_GIVING_UP ? RETRY_DELAYS_MS[attempt] : undefined;
+      let retryAfterMs = 0;
+      try {
+        const response = await fetchFn(input, init);
+        if (response.status !== 429 && response.status < 500) return response;
+        if (delayMs === undefined) {
+          failures += 1;
+          return response;
+        }
+        retryAfterMs = Number(response.headers?.get('retry-after') ?? 0) * 1000 || 0;
+      } catch (error) {
+        if (delayMs === undefined) {
+          failures += 1;
+          throw error;
+        }
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, Math.max(delayMs ?? 0, Math.min(retryAfterMs, MAX_RETRY_AFTER_MS)));
+      });
+    }
+  };
 }
 
 async function lrclibGetJson<T>(
@@ -339,8 +376,11 @@ async function lrclibGetJson<T>(
       'Lrclib-Client': LRCLIB_CLIENT_ID,
     },
   });
-  if (resp.status === 404 || !resp.ok) {
+  if (resp.status === 404) {
     return null;
+  }
+  if (!resp.ok) {
+    throw new Error(`LRCLIB answered HTTP ${resp.status}`);
   }
   return (await resp.json()) as T;
 }
@@ -581,6 +621,8 @@ function buildTrackFromRecord(
   const baseTrack: LyricsTrack = {
     source: 'lrclib',
     ...(record.id !== undefined ? { lrclibId: record.id } : {}),
+    matchedArtist: record.artistName ?? '',
+    matchedTitle: record.trackName ?? record.name ?? '',
     isSynced: lines.length > 0,
     hasWordSync,
     offsetMs: 0,
@@ -741,11 +783,14 @@ interface SongQuery {
 interface FoundRecords {
   readonly scoredRecords: readonly ScoredCandidateRecord[];
   readonly matchStrategy: string;
+  /** True when some requests failed, so "nothing found" is not a real answer. */
+  readonly failed: boolean;
 }
 
 /** Readings of an artist and title worth searching for, most literal first. */
 function songQueries(artist: string, title: string): readonly SongQuery[] {
-  const core = { artist: artist && coreTitle(artist), title: coreTitle(title) };
+  // `Eurovision 2008 Turkey: Mor ve Ötesi` names the event first, then the artist.
+  const core = { artist: artist && coreTitle(artist.replace(/^.*:\s+/, '')), title: coreTitle(title) };
   const queries: SongQuery[] = [{ artist, title }, core];
   if (core.artist) {
     // Some uploads are named `Song - Artist`.
@@ -762,9 +807,10 @@ function songQueries(artist: string, title: string): readonly SongQuery[] {
 function isLikelySong(record: LrclibCandidateRecord, { artist, title }: SongQuery): boolean {
   const recordTitle = record.trackName ?? record.name ?? '';
   const recordArtist = record.artistName ?? '';
-  if (!artist) {
-    return stringSimilarity(title, `${recordArtist} ${recordTitle}`) >= 0.75;
-  }
+  // The title may spell out both, whether or not there is an uploader's name posing as the artist.
+  const spelledOut = stringSimilarity(title, `${recordArtist} ${recordTitle}`);
+  if (spelledOut >= (artist ? 0.9 : 0.75)) return true;
+  if (!artist) return false;
   return (
     stringSimilarity(title, recordTitle) >= 0.7 &&
     (stringSimilarity(artist, recordArtist) >= 0.6 ||
@@ -788,19 +834,60 @@ function rateMatch(record: LrclibCandidateRecord | undefined, query: SongQuery):
   return recordHasSyncedContent(record) ? MatchQuality.TimedSong : MatchQuality.UntimedSong;
 }
 
+/** A loose match that is still convincing: a distinctive title in full, at the same length. */
+function isStrongCoincidence(
+  candidate: LyricMatchCandidate,
+  title: string,
+  durationSec: number | undefined,
+): boolean {
+  return (
+    foldToAscii(title).includes(' ') &&
+    stringSimilarity(title, candidate.trackName) >= 0.9 &&
+    (durationSec === undefined ||
+      candidate.durationSec === undefined ||
+      Math.abs(candidate.durationSec - durationSec) <= 3)
+  );
+}
+
+/** Whether lyrics filed under `matched` plausibly are for the song `artist` – `title`. */
+export function isSameSong(
+  song: { readonly artist: string; readonly title: string },
+  matched: { readonly artist: string; readonly title: string },
+): boolean {
+  const record = { artistName: matched.artist, trackName: matched.title };
+  return songQueries(song.artist, song.title).some((reading) => isLikelySong(record, reading));
+}
+
+/** Artist and title an LRCLIB record is filed under, or `null` if it no longer exists. */
+export async function fetchLyricsIdentity(
+  lrclibId: number,
+  fetchFn: FetchLike = globalThis.fetch,
+): Promise<{ readonly artist: string; readonly title: string } | null> {
+  const record = await lrclibGetJson<LrclibCandidateRecord>(
+    `/api/get/${lrclibId}`,
+    {},
+    withRetries(fetchFn),
+  );
+  return record
+    ? { artist: record.artistName ?? '', title: record.trackName ?? record.name ?? '' }
+    : null;
+}
+
 /** Search LRCLIB for one artist/title reading, best match first. */
 async function findRecords(
   { artist, title }: SongQuery,
+  scope: SearchScope,
   durationSec: number | undefined,
   fetchFn: FetchLike,
   warnings: string[],
 ): Promise<FoundRecords> {
+  let failed = false;
   let scoredRecords: ScoredCandidateRecord[] = [];
   let exactUnsyncedFallback: LrclibCandidateRecord | null = null;
   let matchStrategy = 'not_found';
 
   // 1. Exact signature match (`/api/get`)
-  if (artist && title) {
+  if (scope === 'song' && artist && title) {
     try {
       const exact = await lrclibGetJson<LrclibCandidateRecord>(
         '/api/get',
@@ -825,6 +912,7 @@ async function findRecords(
         }
       }
     } catch (err: unknown) {
+      failed = true;
       warnings.push(`LRCLIB /api/get failed: ${String(err)}`);
     }
   }
@@ -836,6 +924,7 @@ async function findRecords(
         '/api/v2/search',
         artist,
         title,
+        scope,
         fetchFn,
       );
       const withLyrics = candidates.filter(recordHasAnyLyrics);
@@ -912,6 +1001,7 @@ async function findRecords(
         }
       }
     } catch (err: unknown) {
+      failed = true;
       warnings.push(`LRCLIB /api/v2/search failed: ${String(err)}`);
     }
   }
@@ -923,6 +1013,7 @@ async function findRecords(
         '/api/search',
         artist,
         title,
+        scope,
         fetchFn,
       );
       const withLyrics = candidates.filter(recordHasAnyLyrics);
@@ -940,6 +1031,7 @@ async function findRecords(
         }
       }
     } catch (err: unknown) {
+      failed = true;
       warnings.push(`LRCLIB /api/search failed: ${String(err)}`);
     }
   }
@@ -954,7 +1046,7 @@ async function findRecords(
     matchStrategy = 'lrclib_get_exact';
   }
 
-  return { scoredRecords, matchStrategy };
+  return { scoredRecords, matchStrategy, failed };
 }
 
 /**
@@ -991,18 +1083,33 @@ export async function lookupLyrics(
     : Promise.resolve({ introOffsetMs: 0, midSkits: [] });
 
   // Try the song as named first, then progressively simpler readings of a cluttered title.
-  let found: FoundRecords = { scoredRecords: [], matchStrategy: 'not_found' };
-  let foundQuality = MatchQuality.None;
+  const service = withRetries(fetchFn);
+  let found: FoundRecords = { scoredRecords: [], matchStrategy: 'not_found', failed: false };
+  let foundQuality = MatchQuality.None as MatchQuality;
   let query: SongQuery = { artist, title };
-  for (const candidate of songQueries(artist, title)) {
-    const result = await findRecords(candidate, req.durationSec, fetchFn, warnings);
+  let failed = false;
+  const consider = async (candidate: SongQuery, scope: SearchScope): Promise<void> => {
+    const result = await findRecords(candidate, scope, req.durationSec, service, warnings);
+    failed ||= result.failed;
     const quality = rateMatch(result.scoredRecords[0]?.record, candidate);
     if (quality > foundQuality) {
       found = result;
       foundQuality = quality;
       query = candidate;
     }
-    if (quality === MatchQuality.TimedSong) break;
+  };
+  const readings = songQueries(artist, title);
+  for (const reading of readings) {
+    await consider(reading, 'song');
+    if (foundQuality === MatchQuality.TimedSong) break;
+  }
+  // Another artist's song of the same name is a last resort, and only after a complete search: a
+  // busy service must not make the wrong song look like the best there is.
+  if (artist && foundQuality < MatchQuality.UntimedSong && !failed) {
+    for (const reading of readings.slice(0, 2)) {
+      await consider(reading, 'title');
+      if (foundQuality >= MatchQuality.Loose) break;
+    }
   }
   const { scoredRecords, matchStrategy } = found;
 
@@ -1022,8 +1129,13 @@ export async function lookupLyrics(
     warnings,
   );
   const winner = finalCandidates[0];
+  // Too uncertain to put on stage unasked: offer the choices, but show no lyrics until one is picked.
+  const isGuess =
+    winner !== undefined &&
+    foundQuality === MatchQuality.Loose &&
+    !isStrongCoincidence(winner, query.title, effectiveVideoDurationSec);
 
-  if (!winner) {
+  if (!winner || isGuess) {
     return {
       track: {
         source: 'none',
@@ -1034,8 +1146,9 @@ export async function lookupLyrics(
         plainLyrics: '',
       },
       matchStrategy,
-      confidence: 'none',
-      candidates: [],
+      confidence: winner ? 'ambiguous' : 'none',
+      candidates: finalCandidates,
+      ...(failed ? { incomplete: true } : {}),
       sponsorBlockIntroOffsetMs: sponsorBlock.introOffsetMs,
       hasMidSongSkits: sponsorBlock.midSkits.length > 0,
       latencyMs: Math.round(performance.now() - startMs),

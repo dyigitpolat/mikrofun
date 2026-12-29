@@ -26,6 +26,8 @@ export {
   checkLyricsDurationMatch,
   createManualLyricsTrack,
   fetchSponsorBlockIntro,
+  fetchLyricsIdentity,
+  isSameSong,
   lookupLyrics,
   parseSponsorBlockSegments,
   rerankCandidatesForVideoDuration,

@@ -2,7 +2,13 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { coreTitle } from '../lyrics';
-import { buildUploadedSongMetadata, hasLyricText, resolveSongLyrics, titleFromFileName } from './songLookup';
+import {
+  buildUploadedSongMetadata,
+  hasLyricText,
+  isFromAnotherSong,
+  resolveSongLyrics,
+  titleFromFileName,
+} from './songLookup';
 
 describe('titleFromFileName', () => {
   it.each([
@@ -85,7 +91,7 @@ describe('coreTitle', () => {
 describe('resolveSongLyrics', () => {
   interface Entry { artistName: string; trackName: string; duration: number; syncedLyrics?: string; plainLyrics?: string }
   /** A lyrics service that, like the real one, needs every searched word to match. */
-  function serve(entries: readonly Entry[]): string[] {
+  function serve(entries: readonly Entry[], refuse: (url: string) => boolean = () => false): string[] {
     const asked: string[] = [];
     const fold = (text: string): string => text.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/ı/g, 'i');
     const words = (text: string): string[] => fold(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
@@ -93,7 +99,13 @@ describe('resolveSongLyrics', () => {
       const url = new URL(input);
       const q = url.searchParams;
       asked.push(`${url.pathname} ${q.get('artist_name') ?? ''}|${q.get('track_name') ?? q.get('q') ?? ''}`);
+      if (refuse(decodeURIComponent(input).replaceAll('+', ' '))) return new Response('busy', { status: 429 });
       const records = entries.map((entry, id) => ({ id: id + 1, ...entry }));
+      const byId = /^\/api\/get\/(\d+)$/.exec(url.pathname);
+      if (byId) {
+        const hit = records.find((r) => r.id === Number(byId[1]));
+        return Response.json(hit ?? {}, { status: hit ? 200 : 404 });
+      }
       if (url.pathname === '/api/get') {
         const hit = records.find((r) => fold(r.artistName) === fold(q.get('artist_name') ?? '') && fold(r.trackName) === fold(q.get('track_name') ?? ''));
         return Response.json(hit ?? {}, { status: hit ? 200 : 404 });
@@ -114,6 +126,12 @@ describe('resolveSongLyrics', () => {
     expect(found.lyricConfidence).toBe('high');
   });
 
+  it('finds a song whose artist is introduced by an event', async () => {
+    serve([deli]);
+    const found = await resolveSongLyrics(song('Deli', 'Eurovision 2008 Turkey: Mor ve Ötesi'));
+    expect(found.lyrics.lines[0]?.text).toBe('Aranıyor');
+  });
+
   it('finds a song named without a dash, or with artist and title swapped', async () => {
     serve([deli]);
     expect(await resolveSongLyrics(song('mor ve ötesi deli eurovision 2008 live', ''))).toMatchObject({ lyricConfidence: 'high' });
@@ -128,6 +146,46 @@ describe('resolveSongLyrics', () => {
     const found = await resolveSongLyrics(song('zzqx noise', ''));
     expect(found.lyricConfidence).toBe('none');
     expect(hasLyricText(found.lyrics)).toBe(false);
+  });
+
+  const soundsDeli: Entry = { artistName: "Sound's Deli", trackName: "Sound's Deli", duration: 197, syncedLyrics: '[00:31.00] With caution, Just keep it fresh' };
+  const otherDeli: Entry = { artistName: 'Shayea', trackName: 'Deli', duration: 347, syncedLyrics: '[00:09.00] Another Deli' };
+  const cluttered = song('Deli - Türkiye 🇹🇷 - Grand Final - Eurovision 2008');
+
+  it('never settles for another artist’s song because the service was busy', async () => {
+    serve([soundsDeli, otherDeli, deli], (url) => /mor ve/i.test(url));
+    const found = await resolveSongLyrics(cluttered);
+    expect(hasLyricText(found.lyrics)).toBe(false);
+    expect(found.incomplete).toBe(true);
+  }, 15_000);
+
+  it('rides out a short refusal and still finds the right song', async () => {
+    let refusals = 2;
+    serve([soundsDeli, otherDeli, deli], (url) => url.includes('/api/get?') && refusals-- > 0);
+    const found = await resolveSongLyrics(cluttered);
+    expect(found.lyrics.lines[0]?.text).toBe('Aranıyor');
+    expect(found.incomplete).toBe(false);
+  }, 15_000);
+
+  it('offers songs that merely share the name as choices instead of showing one', async () => {
+    serve([otherDeli]);
+    const found = await resolveSongLyrics(cluttered);
+    expect(hasLyricText(found.lyrics)).toBe(false);
+    expect(found.lyricConfidence).toBe('ambiguous');
+    expect(found.lyricCandidates.map((c) => c.artistName)).toEqual(['Shayea']);
+  });
+
+  it('recognises saved lyrics that belong to another song, unless the user chose them', async () => {
+    serve([soundsDeli, deli]);
+    const saved = (lrclibId: number, extra: object = {}) => ({
+      source: 'lrclib' as const, lrclibId, isSynced: true, hasWordSync: false, offsetMs: 0, lines: [], plainLyrics: 'x', ...extra,
+    });
+    expect(await isFromAnotherSong(cluttered, saved(1))).toBe(true);
+    expect(await isFromAnotherSong(cluttered, saved(2))).toBe(false);
+    expect(await isFromAnotherSong(cluttered, saved(1, { confirmedByUser: true }))).toBe(false);
+    expect(await isFromAnotherSong(cluttered, saved(9, { matchedArtist: 'Shayea', matchedTitle: 'Deli' }))).toBe(true);
+    expect(await isFromAnotherSong(cluttered, { ...saved(1), source: 'user-pasted' })).toBe(false);
+    expect(await isFromAnotherSong(cluttered, saved(404))).toBe(false);
   });
 
   it('uses lyrics stored in the file unless the online match is certain', async () => {

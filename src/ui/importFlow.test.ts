@@ -65,6 +65,7 @@ describe('SongImportController', () => {
       lyrics: FRESH_LYRICS,
       lyricConfidence: 'high',
       lyricCandidates: [],
+      incomplete: false,
     }));
   });
 
@@ -152,6 +153,25 @@ describe('SongImportController', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(callbacks.onMetadataAndLyrics).toHaveBeenCalledTimes(lookups);
     }
+  });
+
+  it('replaces saved lyrics that belong to another song', async () => {
+    const stem = fakeStereo(10, SAMPLE_RATE, () => 0);
+    const wrong: LyricsTrack = { ...FRESH_LYRICS, lrclibId: 7, matchedArtist: "Sound's Deli", matchedTitle: "Sound's Deli", plainLyrics: 'With caution' };
+    const { controller, callbacks } = setup({
+      loadSong: vi.fn(async (): Promise<CachedSongData> => ({
+        entry: {
+          cacheKey: 'k', modelId: 'dsp-midside', cachedAtMs: 0, totalBytes: 0, durationSec: 1, hasPitchBars: false, hasLyrics: true,
+          metadata: { id: 'x', title: 'Deli', artist: 'Mor ve Ötesi', durationSec: 1 },
+        },
+        buffers: { instrumental: stem, vocals: stem },
+        lyrics: wrong,
+      })),
+    });
+    await controller.loadFromCache('k');
+    await vi.waitFor(() => expect(callbacks.onMetadataAndLyrics).toHaveBeenCalledTimes(1));
+    expect(callbacks.onMetadataAndLyrics.mock.calls[0]?.[1].plainLyrics).toBe('Fresh line');
+    expect(callbacks.onToast).toHaveBeenCalledWith(expect.stringContaining('belonged to another song'), 'info');
   });
 
   it('never carries the previous song’s lyrics into the next one', async () => {
