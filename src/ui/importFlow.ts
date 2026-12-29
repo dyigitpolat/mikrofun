@@ -6,7 +6,7 @@
  *    deduplicating `(modelId, modelUrl)` so an upload reuses the initialized model in 0 ms.
  * 2. **Instant replay**: a content hash of the file finds songs that were already prepared.
  * 3. **Read**: decode the file and read its tags; look up lyrics in parallel with the rest.
- * 4. **Separate**: remove vocals window by window, stitching stems and extracting melody bars.
+ * 4. **Separate**: remove vocals window by window, building stems and extracting melody bars.
  *    **"Stop & Sing Now"** ends this early and keeps the part that is ready.
  * 5. **Sync & save**: auto-sync or drift-correct the lyrics and store everything in OPFS.
  */
@@ -16,20 +16,20 @@ import {
   DEFAULT_MDX_VOC_FT_URL,
   DEFAULT_ROFORMER_URL,
   MAX_SONG_DURATION_SEC,
-  MDX_CHUNK_SIZE,
   MDX_DEFAULT_OVERLAP,
   MDX_SAMPLE_RATE,
   MDX_TRIM,
-  OverlapAddStitcher,
+  StemBuilder,
   SongOpfsCache,
   computeFileSongId,
   decodeSongFile,
+  detectDevice,
   downsampleStereoTo16kMono,
   inspectMediaFile,
   isWebGpuAvailable,
+  mdxWindowSamples,
   planSongChunks,
   type CachedSongData,
-  type DecodedSong,
   type SeparatorStatus,
   type TrackAudioBuffers,
 } from '../audio';
@@ -55,7 +55,7 @@ import type {
   SongMetadata,
 } from '../types/karaoke';
 import { formatTime } from './formatters';
-import { buildUploadedSongMetadata, materializeCachedBuffers, resolveSongLyrics } from './songLookup';
+import { buildUploadedSongMetadata, resolveSongLyrics } from './songLookup';
 import {
   describeImportMessage,
   resolveImportStageStep,
@@ -66,10 +66,7 @@ import {
 const CHUNK_OVERLAP_SEC = 1.5;
 /** RoFormer processes 8 s at a time, so one window is exactly one model run. */
 const ROFORMER_CHUNK_SEC = 8.0;
-/** Exactly two overlapping MDX model windows (~10.2 s): the least wasted work per second of song. */
-const MDX_CHUNK_SEC =
-  (MDX_CHUNK_SIZE + Math.floor((1 - MDX_DEFAULT_OVERLAP) * MDX_CHUNK_SIZE) - 2 * MDX_TRIM) /
-  MDX_SAMPLE_RATE;
+const MDX_TARGET_CHUNK_SEC = 10;
 /** Separation can finish before a slow lyrics server answers; never hold the song longer than this. */
 const LYRICS_WAIT_LIMIT_MS = 15_000;
 
@@ -96,7 +93,7 @@ export interface ImportSnapshot {
   } | null;
 }
 
-/** Stitched stems, synced lyrics, pitch bars, and OPFS record ready for instant karaoke playback. */
+/** Separated stems, synced lyrics, pitch bars, and OPFS record ready for instant karaoke playback. */
 export interface PreparedSong {
   readonly metadata: SongMetadata;
   readonly buffers: TrackAudioBuffers;
@@ -148,8 +145,9 @@ export interface SongImportCallbacks {
 /** Orchestrates background model preload, instant replay, and file import. */
 export class SongImportController {
   private readonly separator = new ChunkSeparator();
+  private readonly device = detectDevice();
 
-  private stitcher: OverlapAddStitcher | null = null;
+  private stems: StemBuilder | null = null;
   private activeMetadata: SongMetadata | null = null;
   private activeLyrics: LyricsTrack | null = null;
   private accumulatedBars: NoteBar[] = [];
@@ -169,6 +167,8 @@ export class SongImportController {
   private inFlightModelKey: string | null = null;
   private inFlightModelPromise: Promise<SeparatorStatus> | null = null;
   private modelReady = false;
+  /** Pending unload; a new model must not start loading until it is done. */
+  private modelRelease: Promise<void> = Promise.resolve();
   private lyricsReady = false;
   private advancedSeparationEnabled = false;
   private aiPrecisionSyncEnabled = false;
@@ -223,6 +223,10 @@ export class SongImportController {
       return;
     }
     this.advancedSeparationEnabled = advancedSeparation;
+    if (this.device.isIos) {
+      // Holding the model while nothing is being prepared costs memory iOS may not have to spare.
+      return;
+    }
     try {
       await this.ensureSeparatorInitialized(optionalOnnxModelUrl, false, this.sessionSeq);
     } catch {
@@ -246,6 +250,7 @@ export class SongImportController {
     this.activeLyrics = null;
     this.activeMetadata = null;
     this.accumulatedBars = [];
+    if (this.device.isIos) this.modelReady = false;
 
     try {
       this.emitStatus('reading-file', `Reading "${file.name}"…`);
@@ -256,32 +261,17 @@ export class SongImportController {
       if (isStale()) return;
       // A song that was stopped early only holds its beginning, so prepare it again in full.
       if (cached && cached.entry.metadata.fullDurationSec === undefined) {
-        await this.openCachedSong(cached, mySession);
+        this.openCachedSong(cached, mySession);
         return;
       }
 
-      const info = await inspectMediaFile(file);
-      if (isStale()) return;
-      assertSupportedDuration(info.durationSec);
-      const song = await decodeSongFile(file, info.hasVideo);
-      if (isStale()) return;
-      assertSupportedDuration(song.durationSec);
-
-      const metadata = buildUploadedSongMetadata(songId, file, info, song.durationSec);
-      this.activeMetadata = metadata;
-      this.songDurationSec = song.durationSec;
-      this.callbacks.onFileRead(metadata, info.hasVideo ? file : null);
-      const lyricsSettled = this.findLyrics(metadata, mySession);
-
-      await this.ensureSeparatorInitialized(optionalOnnxModelUrl, true, mySession);
-      if (isStale()) return;
-      await this.separateSong(song, isStale);
-      if (isStale()) return;
+      const prepared = await this.readAndSeparate(file, songId, optionalOnnxModelUrl, mySession);
+      if (!prepared || isStale()) return;
 
       this.emitStatus('syncing', 'Finishing up & syncing lyrics…');
-      await lyricsSettled;
+      await prepared.lyricsSettled;
       if (isStale()) return;
-      await this.finishSong(info.hasVideo ? file : null, mySession);
+      await this.finishSong(prepared.hasVideo ? file : null, mySession);
     } catch (err) {
       if (isStale()) return;
       const msg = err instanceof Error ? err.message : 'That file could not be prepared.';
@@ -290,9 +280,52 @@ export class SongImportController {
     } finally {
       if (!isStale()) {
         this.importing = false;
-        this.stitcher = null;
+        this.stems = null;
+        void this.releaseIdleModel();
       }
     }
+  }
+
+  /** Decode the file and separate it into `this.stems`. Returns `null` if cancelled meanwhile. */
+  private async readAndSeparate(
+    file: File,
+    songId: string,
+    optionalOnnxModelUrl: string | undefined,
+    mySession: number,
+  ): Promise<{ readonly hasVideo: boolean; readonly lyricsSettled: Promise<void> } | null> {
+    const isStale = (): boolean => mySession !== this.sessionSeq;
+    const info = await inspectMediaFile(file);
+    if (isStale()) return null;
+    assertSupportedDuration(info.durationSec);
+    const song = await decodeSongFile(file, info.hasVideo);
+    if (isStale()) return null;
+    assertSupportedDuration(song.duration);
+
+    const metadata = buildUploadedSongMetadata(songId, file, info, song.duration);
+    this.activeMetadata = metadata;
+    this.songDurationSec = song.duration;
+    this.callbacks.onFileRead(metadata, info.hasVideo ? file : null);
+    const lyricsSettled = this.findLyrics(metadata, mySession);
+
+    await this.modelRelease;
+    await this.ensureSeparatorInitialized(optionalOnnxModelUrl, true, mySession);
+    if (isStale()) {
+      if (!this.importing) void this.releaseIdleModel();
+      return null;
+    }
+    await this.separateSong(song, isStale);
+    if (isStale()) return null;
+    await this.releaseIdleModel();
+    return { hasVideo: info.hasVideo, lyricsSettled };
+  }
+
+  /** On iOS, unload the model whenever it is not in use; the next song reloads it from cache. */
+  private async releaseIdleModel(): Promise<void> {
+    const inUse = this.importing && this.inFlightModelPromise !== null;
+    if (!this.device.isIos || inUse || !this.separator.getStatus().initialized) return;
+    this.initializedModelKey = null;
+    this.modelRelease = this.separator.dispose();
+    await this.modelRelease;
   }
 
   /** End separation after the current window and sing with the part that is ready. */
@@ -310,11 +343,12 @@ export class SongImportController {
     this.step5AiSyncAbort = null;
     this.importing = false;
     this.finishEarlyRequested = false;
-    this.stitcher = null;
+    this.stems = null;
     this.separatedDurationSec = 0;
     this.songDurationSec = 0;
     this.lyricsReady = false;
     this.emitStatus('idle', '');
+    void this.releaseIdleModel();
   }
 
   public async loadFromCache(songIdOrKey: string): Promise<void> {
@@ -326,7 +360,7 @@ export class SongImportController {
     this.cancelImport();
     this.manualLyricsOverride = null;
     this.pendingPlainLyrics = null;
-    await this.openCachedSong(cached, this.sessionSeq);
+    this.openCachedSong(cached, this.sessionSeq);
   }
 
   public async dispose(): Promise<void> {
@@ -341,15 +375,13 @@ export class SongImportController {
     await this.separator.dispose();
   }
 
-  private async openCachedSong(cached: CachedSongData, mySession: number): Promise<void> {
-    const buffers = await materializeCachedBuffers(cached);
-    if (mySession !== this.sessionSeq) return;
+  private openCachedSong(cached: CachedSongData, mySession: number): void {
     const { metadata, modelId, durationSec } = cached.entry;
     this.activeLyrics = cached.lyrics ?? null;
     this.emitStatus('idle', '');
     this.callbacks.onCachedSongLoaded(
       metadata,
-      buffers,
+      cached.buffers,
       cached.lyrics ?? null,
       cached.pitchBars ?? [],
       modelId,
@@ -389,15 +421,20 @@ export class SongImportController {
     return Promise.race([lookup, timeout]);
   }
 
-  private async separateSong(song: DecodedSong, isStale: () => boolean): Promise<void> {
-    const windowSec = this.activeModelId === 'roformer-webgpu' ? ROFORMER_CHUNK_SEC : MDX_CHUNK_SEC;
+  private async separateSong(song: AudioBuffer, isStale: () => boolean): Promise<void> {
+    const windowSec =
+      this.activeModelId === 'roformer-webgpu'
+        ? ROFORMER_CHUNK_SEC
+        : mdxChunkSec(this.device.mdxFrames);
     const spans = planSongChunks(
-      Math.min(song.left.length, song.right.length),
+      song.length,
       Math.round(windowSec * song.sampleRate),
       Math.round(CHUNK_OVERLAP_SEC * song.sampleRate),
     );
-    const stitcher = new OverlapAddStitcher(song.sampleRate, CHUNK_OVERLAP_SEC, song.durationSec + 1);
-    this.stitcher = stitcher;
+    const stems = new StemBuilder(song, CHUNK_OVERLAP_SEC);
+    this.stems = stems;
+    const left = song.getChannelData(0);
+    const right = song.getChannelData(1);
     this.separationStartedAtMs = performance.now();
 
     for (const [index, span] of spans.entries()) {
@@ -407,7 +444,7 @@ export class SongImportController {
         describeImportMessage({
           status: 'separating',
           separatedSec: this.separatedDurationSec,
-          totalDurationSec: song.durationSec,
+          totalDurationSec: song.duration,
         }),
       );
       const separated = await this.separator.separate({
@@ -415,11 +452,11 @@ export class SongImportController {
         startSec: span.start / song.sampleRate,
         durationSec: (span.end - span.start) / song.sampleRate,
         sampleRate: song.sampleRate,
-        left: song.left.subarray(span.start, span.end),
-        right: song.right.subarray(span.start, span.end),
+        left: left.subarray(span.start, span.end),
+        right: right.subarray(span.start, span.end),
       });
       if (isStale()) return;
-      stitcher.appendChunk(separated, span.isLast);
+      stems.addChunk(separated, span.isLast);
       this.separatedDurationSec = separated.startSec + separated.durationSec;
 
       const melody = extractMelodyFromVocalStem(separated.vocalMono16k, 16000, separated.startSec, {
@@ -432,15 +469,16 @@ export class SongImportController {
 
   /** Sync lyrics to the finished vocal stem, save the song, and hand it to the stage. */
   private async finishSong(video: File | null, mySession: number): Promise<void> {
-    const stitcher = this.stitcher;
     const metadata = this.activeMetadata;
-    if (!stitcher || !metadata || stitcher.getStitchedLength() === 0) {
+    if (!this.stems || !metadata || this.separatedDurationSec === 0) {
       throw new Error('No audio was found in that file.');
     }
 
-    const totalSamples = stitcher.getStitchedLength();
-    const slice = stitcher.sliceRange(0, totalSamples);
-    const durationSec = totalSamples / slice.sampleRate;
+    const buffers = this.stems.finish();
+    this.stems = null;
+    const { sampleRate, duration: durationSec } = buffers.vocals;
+    const vocalLeft = buffers.vocals.getChannelData(0);
+    const vocalRight = buffers.vocals.getChannelData(1);
     const stoppedEarly = this.songDurationSec - durationSec > 1;
     const finalMetadata: SongMetadata = {
       ...metadata,
@@ -448,7 +486,7 @@ export class SongImportController {
       ...(stoppedEarly ? { fullDurationSec: this.songDurationSec } : {}),
     };
 
-    const vocalMono16k = downsampleStereoTo16kMono(slice.vocalLeft, slice.vocalRight, slice.sampleRate);
+    const vocalMono16k = downsampleStereoTo16kMono(vocalLeft, vocalRight, sampleRate);
     const synced = await this.syncLyrics(vocalMono16k, durationSec, mySession);
     if (mySession !== this.sessionSeq) return;
 
@@ -468,11 +506,11 @@ export class SongImportController {
       .saveSong({
         metadata: finalMetadata,
         modelId,
-        sampleRate: slice.sampleRate,
-        instrumentalLeft: slice.instrumentalLeft,
-        instrumentalRight: slice.instrumentalRight,
-        vocalLeft: slice.vocalLeft,
-        vocalRight: slice.vocalRight,
+        sampleRate,
+        instrumentalLeft: buffers.instrumental.getChannelData(0),
+        instrumentalRight: buffers.instrumental.getChannelData(1),
+        vocalLeft,
+        vocalRight,
         ...(synced.lyrics ? { lyrics: synced.lyrics } : {}),
         pitchBars: finalBars,
       })
@@ -485,22 +523,16 @@ export class SongImportController {
       );
     }
 
-    const decodeCtx = new AudioContext({ latencyHint: 'interactive' });
-    try {
-      const buffers = stitcher.toAudioBuffers(decodeCtx);
-      this.emitStatus('idle', '');
-      this.callbacks.onSongPrepared({
-        metadata: finalMetadata,
-        buffers,
-        lyrics: synced.lyrics,
-        bars: finalBars,
-        modelId,
-        savedEntry,
-        autoSyncedPlainLyrics: synced.autoSyncedPlainLyrics,
-      });
-    } finally {
-      await decodeCtx.close().catch(() => undefined);
-    }
+    this.emitStatus('idle', '');
+    this.callbacks.onSongPrepared({
+      metadata: finalMetadata,
+      buffers,
+      lyrics: synced.lyrics,
+      bars: finalBars,
+      modelId,
+      savedEntry,
+      autoSyncedPlainLyrics: synced.autoSyncedPlainLyrics,
+    });
 
     if (savedEntry && video) {
       void this.cache
@@ -683,6 +715,7 @@ export class SongImportController {
         modelId: requestedModelId,
         modelUrl,
         preferWebGpu: webgpu,
+        mdxFrames: this.device.mdxFrames,
         onProgress: (progress) => {
           this.lastModelProgress = progress;
           this.callbacks.onBackgroundModelStatus?.({
@@ -821,6 +854,18 @@ export class SongImportController {
         : {}),
     };
   }
+}
+
+/**
+ * Length of audio to separate per step: a whole number of overlapping model windows closest to
+ * 10 s, so no model run is spent on audio that is already covered.
+ */
+function mdxChunkSec(frames: number): number {
+  const windowSamples = mdxWindowSamples(frames);
+  const step = Math.floor((1 - MDX_DEFAULT_OVERLAP) * windowSamples);
+  const target = MDX_TARGET_CHUNK_SEC * MDX_SAMPLE_RATE + 2 * MDX_TRIM;
+  const extraWindows = Math.max(1, Math.round((target - windowSamples) / step));
+  return (windowSamples + extraWindows * step - 2 * MDX_TRIM) / MDX_SAMPLE_RATE;
 }
 
 function assertSupportedDuration(durationSec: number | undefined): void {

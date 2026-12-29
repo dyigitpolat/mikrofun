@@ -13,6 +13,7 @@ import {
   LocalVideoBackdrop,
   SongOpfsCache,
   YouTubeBackgroundPlayer,
+  detectDevice,
   downsampleStereoTo16kMono,
   type PlaybackMonitorMode,
   type TrackAudioBuffers,
@@ -83,6 +84,7 @@ import {
   type BackgroundModelStatus,
 } from './statusFormatter';
 import { TutorialTourController, isTutorialSeen } from './tutorialTour';
+import { ScreenWakeLock } from './wakeLock';
 
 const VIDEO_SYNC_INTERVAL_MS = 250;
 const YT_AMBIENT_FALLBACK_TIMEOUT_MS = 5000;
@@ -121,13 +123,15 @@ export class KaraokeAppController {
   private readonly modals: StageModalsController;
   private readonly songImport: SongImportController;
   private readonly tutorialTour: TutorialTourController;
+  private readonly wakeLock = new ScreenWakeLock();
+  private readonly isIos = detectDevice().isIos;
 
   private octaveInvariant = true;
   private showMelody = true;
   private showScore = true;
   private videoBackgroundVisible = true;
   private advancedSeparation = false;
-  private aiPrecisionSyncEnabled = loadSavedAiPrecisionSync();
+  private aiPrecisionSyncEnabled = !detectDevice().isIos && loadSavedAiPrecisionSync();
   private aiSyncModelCached = false;
   private melodyClarityMin = loadSavedMelodyClarity();
   private settingsOpen = false;
@@ -228,6 +232,7 @@ export class KaraokeAppController {
     this.songImport = new SongImportController(this.cache, {
       onSnapshot: (snap) => {
         this.importSnapshot = snap;
+        this.wakeLock.setWanted(snap.active && snap.status !== 'error');
         if (snap.active && this.tutorialPreviewingImportHud) {
           this.tutorialPreviewingImportHud = false;
           this.refs.importHud.classList.remove('pointer-events-none');
@@ -328,6 +333,9 @@ export class KaraokeAppController {
     this.songImport.setMelodyClarityMin(this.melodyClarityMin);
     this.songImport.setAiPrecisionSyncEnabled(this.aiPrecisionSyncEnabled);
     this.syncAiPrecisionSettingsUi();
+    if (this.isIos) {
+      this.disableHeavyModelSettings();
+    }
     void isCtcModelCached()
       .then((cached) => {
         this.aiSyncModelCached = cached;
@@ -360,7 +368,7 @@ export class KaraokeAppController {
       this.pendingPlainLyrics = null;
     }
 
-    // Mount stitched stems + synced lyrics paused cleanly at 0:00 (never auto-play!)
+    // Mount the separated stems + synced lyrics paused cleanly at 0:00 (never auto-play!)
     this.mountLoadedBuffers(
       song.metadata,
       song.buffers,
@@ -803,7 +811,21 @@ export class KaraokeAppController {
       });
   }
 
+  /** RoFormer (~166 MB) and AI Precision Sync (~303 MB) need more memory than iOS gives a page. */
+  private disableHeavyModelSettings(): void {
+    const { advancedSeparationBtn, aiPrecisionSyncBtn } = this.refs;
+    for (const btn of [advancedSeparationBtn, aiPrecisionSyncBtn]) {
+      btn.disabled = true;
+      btn.textContent = 'Unavailable';
+      btn.classList.add('opacity-50');
+    }
+    const reason = 'Needs more memory than iPhone and iPad browsers allow.';
+    this.refs.advancedSeparationWarning.textContent = reason;
+    this.refs.aiPrecisionSyncWarning.textContent = reason;
+  }
+
   private syncAiPrecisionSettingsUi(): void {
+    if (this.refs.aiPrecisionSyncBtn.disabled) return;
     const enabled = this.aiPrecisionSyncEnabled;
     setTogglePillState(this.refs.aiPrecisionSyncBtn, enabled, 'amber');
     this.refs.aiPrecisionSyncBtn.textContent = enabled ? 'On' : 'Off';
@@ -996,7 +1018,12 @@ export class KaraokeAppController {
     if (!metadata || !buffers) {
       return;
     }
+    const pitchBars = this.rawNoteBars.length > 0 ? this.rawNoteBars : this.activeNoteBars;
     try {
+      if (await this.cache.updateLyrics(metadata.id, this.activeModelId, lyrics, pitchBars)) {
+        await this.refreshCacheUi(false);
+        return;
+      }
       const instL = buffers.instrumental.getChannelData(0);
       const instR =
         buffers.instrumental.numberOfChannels > 1 ? buffers.instrumental.getChannelData(1) : instL;
@@ -1011,7 +1038,7 @@ export class KaraokeAppController {
         vocalLeft: vocL,
         vocalRight: vocR,
         lyrics,
-        pitchBars: this.rawNoteBars.length > 0 ? this.rawNoteBars : this.activeNoteBars,
+        pitchBars,
       });
       await this.refreshCacheUi(false);
     } catch {

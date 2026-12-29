@@ -6,6 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CachedSongData, SongOpfsCache } from '../audio';
 import * as mediaFile from '../audio/mediaFile';
+import { ChunkSeparator } from '../audio/separator';
+import { FakeAudioBuffer, fakeStereo } from '../testing/fakeAudioBuffer';
 import type { LyricsTrack, SongMetadata } from '../types/karaoke';
 import { SongImportController, type ImportSnapshot, type SongImportCallbacks } from './importFlow';
 import * as songLookup from './songLookup';
@@ -25,10 +27,10 @@ function lyricsTrack(text: string): LyricsTrack {
 }
 
 function mockDecodedSong(durationSec: number, hasVideo = false): void {
-  const left = Float32Array.from({ length: durationSec * SAMPLE_RATE }, (_, i) => 0.4 * Math.sin(i / 20));
-  const right = left.map((v) => v * 0.5);
   vi.spyOn(mediaFile, 'inspectMediaFile').mockResolvedValue({ hasVideo, durationSec });
-  vi.spyOn(mediaFile, 'decodeSongFile').mockResolvedValue({ left, right, sampleRate: SAMPLE_RATE, durationSec });
+  vi.spyOn(mediaFile, 'decodeSongFile').mockImplementation(async () =>
+    fakeStereo(durationSec * SAMPLE_RATE, SAMPLE_RATE, (i) => 0.4 * Math.sin(i / 20), (i) => 0.2 * Math.sin(i / 20)),
+  );
 }
 
 function setup(cacheOverrides: Partial<Record<keyof SongOpfsCache, unknown>> = {}) {
@@ -53,19 +55,11 @@ function setup(cacheOverrides: Partial<Record<keyof SongOpfsCache, unknown>> = {
   return { controller, cache, callbacks, snapshots };
 }
 
-class FakeAudioContext {
-  createBuffer(channels: number, length: number, sampleRate: number) {
-    const data = Array.from({ length: channels }, () => new Float32Array(length));
-    return { length, sampleRate, duration: length / sampleRate, numberOfChannels: channels, getChannelData: (c: number) => data[c] };
-  }
-  async close(): Promise<void> {}
-}
-
 describe('SongImportController', () => {
   const song = new File([new Uint8Array([1, 2, 3])], 'Artist - Title.mp3', { type: 'audio/mpeg' });
 
   beforeEach(() => {
-    vi.stubGlobal('AudioContext', FakeAudioContext);
+    vi.stubGlobal('AudioBuffer', FakeAudioBuffer);
     vi.spyOn(songLookup, 'resolveSongLyrics').mockImplementation(async (metadata) => ({
       metadata,
       lyrics: FRESH_LYRICS,
@@ -114,7 +108,7 @@ describe('SongImportController', () => {
 
   it('replays a file that was already prepared, but redoes one that was stopped early', async () => {
     mockDecodedSong(3);
-    const stem = new Float32Array(10);
+    const stem = fakeStereo(10, SAMPLE_RATE, () => 0);
     const cached = (fullDurationSec?: number): CachedSongData => ({
       entry: {
         cacheKey: 'k',
@@ -126,11 +120,7 @@ describe('SongImportController', () => {
         hasPitchBars: false,
         hasLyrics: true,
       },
-      sampleRate: SAMPLE_RATE,
-      instrumentalLeft: stem,
-      instrumentalRight: stem,
-      vocalLeft: stem,
-      vocalRight: stem,
+      buffers: { instrumental: stem, vocals: stem },
       lyrics: FRESH_LYRICS,
     });
 
@@ -195,6 +185,41 @@ describe('SongImportController', () => {
     expect(callbacks.onSongPrepared).toHaveBeenCalledTimes(1);
     expect(callbacks.onToast).toHaveBeenCalledWith(expect.stringContaining("Couldn't save"), 'warning');
     expect(cache.saveVideo).not.toHaveBeenCalled();
+  });
+
+  it('on an iPhone loads the model only while a song needs it', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_4 like Mac OS X) AppleWebKit/605.1.15 Version/26.4 Mobile/15E148 Safari/604.1', maxTouchPoints: 5 });
+    mockDecodedSong(25);
+    const init = vi.spyOn(ChunkSeparator.prototype, 'init');
+    const isLoaded = (): boolean =>
+      (init.mock.contexts.at(-1) as ChunkSeparator | undefined)?.getStatus().initialized ?? false;
+    const { controller, cache, callbacks } = setup();
+
+    await controller.preloadModel();
+    expect(init).not.toHaveBeenCalled();
+
+    let loadedWhileSaving: boolean | null = null;
+    vi.mocked(cache.saveSong as (input: { metadata: SongMetadata }) => Promise<unknown>).mockImplementation(async (input: { metadata: SongMetadata }) => {
+      loadedWhileSaving = isLoaded();
+      return { metadata: input.metadata };
+    });
+    await controller.startFromFile(song);
+    expect(callbacks.onSongPrepared).toHaveBeenCalledTimes(1);
+    expect(init.mock.calls[0]?.[0]).toMatchObject({ mdxFrames: 64, preferWebGpu: false });
+    expect(loadedWhileSaving).toBe(false);
+
+    // Cancelling frees it too, and the next song loads it again.
+    callbacks.onNoteBarsUpdated.mockImplementationOnce(() => controller.cancelImport());
+    await controller.startFromFile(song);
+    await vi.waitFor(() => expect(isLoaded()).toBe(false));
+    await controller.startFromFile(song);
+    expect(callbacks.onSongPrepared).toHaveBeenCalledTimes(2);
+
+    // So does a failure partway through.
+    vi.spyOn(ChunkSeparator.prototype, 'separate').mockRejectedValueOnce(new Error('out of memory'));
+    await controller.startFromFile(song);
+    expect(callbacks.onToast).toHaveBeenLastCalledWith('out of memory', 'error');
+    await vi.waitFor(() => expect(isLoaded()).toBe(false));
   });
 
   it('explains unreadable and overlong files instead of hanging', async () => {

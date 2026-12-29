@@ -313,7 +313,7 @@ async function ensureSession(requestId: number, modelUrl: string): Promise<OrtSe
     message: 'Initializing AI Precision Sync WASM runtime…',
   });
 
-  const ort = await import('onnxruntime-web');
+  const ort = await import('onnxruntime-web/wasm');
   // Single-threaded WASM avoids SharedArrayBuffer / COOP-COEP requirements on GitHub Pages & YouTube embeds.
   ort.env.wasm.numThreads = 1;
 

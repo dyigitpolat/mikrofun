@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { AudioChunk, ModelLoadProgress, SeparatedChunk } from '../types/karaoke';
 import {
@@ -10,21 +10,24 @@ import {
   MDX_DIM_F,
   MDX_DIM_T,
   MDX_SAMPLE_RATE,
-  OverlapAddStitcher,
+  MDX_SHORT_DIM_T,
   ROFORMER_CHUNK_SIZE,
   ROFORMER_DIM_T,
   ROFORMER_FEATURES,
   ROFORMER_MASK_ELEMENTS,
   ROFORMER_SAMPLE_RATE,
   SongOpfsCache,
+  StemBuilder,
   YT_PLAYER_STATE,
   buildCacheKey,
   computeFileSongId,
   createCrossfadeWindow,
+  detectDevice,
   downsampleStereoTo16kMono,
   mapYouTubePlayerState,
   mdxStftForward,
   mdxStftInverse,
+  mdxWindowSamples,
   planSongChunks,
   resampleStereo,
   roformerApplyComplexMaskAndIstft,
@@ -33,6 +36,8 @@ import {
   separateMidSideChunk,
   shouldSeekVideoForDrift,
 } from './index';
+import { setMdxModelFrames } from './mdxModelPatch';
+import { FakeAudioBuffer, fakeStereo } from '../testing/fakeAudioBuffer';
 import type { SeparationWorkerRequest, SeparationWorkerResponse } from './index';
 
 describe('youtube.ts — saved-song backdrop status and drift sync', () => {
@@ -60,6 +65,25 @@ describe('youtube.ts — saved-song backdrop status and drift sync', () => {
   });
 });
 
+/** A separated chunk holding a known vocal, half as loud on the right. */
+function vocalChunk(start: number, end: number, sampleRate: number, vocal: (i: number) => number): SeparatedChunk {
+  const left = Float32Array.from({ length: end - start }, (_, i) => vocal(start + i));
+  const unused = new Float32Array(0);
+  return {
+    index: 0,
+    startSec: start / sampleRate,
+    durationSec: left.length / sampleRate,
+    sampleRate,
+    instrumentalLeft: unused,
+    instrumentalRight: unused,
+    vocalLeft: left,
+    vocalRight: left.map((v) => v * 0.5),
+    vocalMono16k: unused,
+    modelId: 'dsp-midside',
+    inferenceMs: 0,
+  };
+}
+
 describe('overlapAdd.ts — COLA Hann stitching & 16 kHz mono downsampling', () => {
   it('creates a symmetric Hann crossfade window summing to exact unity (< 1e-6)', () => {
     const len = 4096;
@@ -76,64 +100,57 @@ describe('overlapAdd.ts — COLA Hann stitching & 16 kHz mono downsampling', () 
     expect(w[overlap]).toBe(1.0);
   });
 
-  it('reconstructs 3 overlapping chunks across both overlap zones with < 1e-5 max error', () => {
-    const sr = 4000;
-    const chunkSec = 8.0;
-    const overlapSec = 1.5;
-    const hopSec = chunkSec - overlapSec;
-    const totalSec = chunkSec + 2 * hopSec; // 21.0 s
-    const totalSamples = Math.round(totalSec * sr);
+  it('separates into stems that add back up to the song at every length, without fading its start or end', () => {
+    vi.stubGlobal('AudioBuffer', FakeAudioBuffer);
+    const sr = 1000;
+    const windowSamples = 8 * sr;
+    const overlapSamples = 1.5 * sr;
+    const vocal = (i: number): number => 0.3 * Math.sin(i / 11);
+    const backing = (i: number): number => 0.5 + 0.2 * Math.cos(i / 5);
+    // Lengths on both sides of each boundary, where a short tail could break the crossfade.
+    for (const total of [1, 400, windowSamples, windowSamples + 1, windowSamples + overlapSamples,
+      windowSamples + overlapSamples + 1, 2 * windowSamples - overlapSamples, 21_000, 60_123]) {
+      const song = fakeStereo(total, sr, (i) => vocal(i) + backing(i), (i) => 0.5 * vocal(i) + backing(i));
+      const builder = new StemBuilder(song, 1.5);
+      const spans = planSongChunks(total, windowSamples, overlapSamples);
+      expect(spans.filter((span) => span.isLast)).toHaveLength(1);
+      for (const span of spans) builder.addChunk(vocalChunk(span.start, span.end, sr, vocal), span.isLast);
 
-    const refInstL = new Float32Array(totalSamples);
-    const refInstR = new Float32Array(totalSamples);
-    const refVocL = new Float32Array(totalSamples);
-    const refVocR = new Float32Array(totalSamples);
-
-    for (let i = 0; i < totalSamples; i++) {
-      const t = i / sr;
-      refInstL[i] = 0.6 * Math.sin(2 * Math.PI * 110 * t);
-      refInstR[i] = 0.5 * Math.cos(2 * Math.PI * 165 * t);
-      refVocL[i] = 0.4 * Math.sin(2 * Math.PI * 330 * t);
-      refVocR[i] = 0.4 * Math.sin(2 * Math.PI * 330 * t);
+      const { instrumental, vocals } = builder.finish();
+      expect(vocals.length).toBe(total);
+      expect(instrumental.length).toBe(total);
+      let worst = 0;
+      for (let i = 0; i < total; i++) {
+        worst = Math.max(
+          worst,
+          Math.abs((vocals.getChannelData(0)[i] ?? 0) - vocal(i)),
+          Math.abs((vocals.getChannelData(1)[i] ?? 0) - 0.5 * vocal(i)),
+          Math.abs((instrumental.getChannelData(0)[i] ?? 0) - backing(i)),
+          Math.abs((instrumental.getChannelData(1)[i] ?? 0) - backing(i)),
+        );
+      }
+      expect(worst, `total=${total}`).toBeLessThan(1e-5);
     }
+    expect(planSongChunks(0, windowSamples, overlapSamples)).toEqual([]);
+    vi.unstubAllGlobals();
+  });
 
-    const stitcher = new OverlapAddStitcher(sr, overlapSec, 25);
-    const chunkSamples = Math.round(chunkSec * sr);
-    const hopSamples = Math.round(hopSec * sr);
+  it('ends both stems with a fade when separation stops early, leaking no vocals into the backing', () => {
+    vi.stubGlobal('AudioBuffer', FakeAudioBuffer);
+    const sr = 1000;
+    const vocal = (i: number): number => 0.3 * Math.sin(i / 11);
+    const builder = new StemBuilder(fakeStereo(60 * sr, sr, (i) => vocal(i) + 0.5), 1.5);
+    builder.addChunk(vocalChunk(0, 8 * sr, sr, vocal), false);
+    builder.addChunk(vocalChunk(6.5 * sr, 14.5 * sr, sr, vocal), false);
 
-    for (let idx = 0; idx < 3; idx++) {
-      const startSample = idx * hopSamples;
-      const endSample = startSample + chunkSamples;
-      const chunk: SeparatedChunk = {
-        index: idx,
-        startSec: idx * hopSec,
-        durationSec: chunkSec,
-        sampleRate: sr,
-        instrumentalLeft: refInstL.slice(startSample, endSample),
-        instrumentalRight: refInstR.slice(startSample, endSample),
-        vocalLeft: refVocL.slice(startSample, endSample),
-        vocalRight: refVocR.slice(startSample, endSample),
-        vocalMono16k: new Float32Array(0),
-        modelId: 'dsp-midside',
-        inferenceMs: 1.0,
-      };
-      stitcher.appendChunk(chunk, idx === 2);
-    }
-
-    expect(stitcher.getStitchedLength()).toBe(totalSamples);
-    const stitched = stitcher.sliceRange(0, totalSamples);
-
-    let maxErr = 0;
-    for (let i = 0; i < totalSamples; i++) {
-      maxErr = Math.max(
-        maxErr,
-        Math.abs((stitched.instrumentalLeft[i] ?? 0) - (refInstL[i] ?? 0)),
-        Math.abs((stitched.instrumentalRight[i] ?? 0) - (refInstR[i] ?? 0)),
-        Math.abs((stitched.vocalLeft[i] ?? 0) - (refVocL[i] ?? 0)),
-        Math.abs((stitched.vocalRight[i] ?? 0) - (refVocR[i] ?? 0))
-      );
-    }
-    expect(maxErr).toBeLessThan(1e-5);
+    const { instrumental, vocals } = builder.finish();
+    const backing = instrumental.getChannelData(0);
+    expect(instrumental.length).toBe(14.5 * sr);
+    expect(vocals.length).toBe(14.5 * sr);
+    for (const i of [0, 7000, 12_000, 12_999]) expect(backing[i]).toBeCloseTo(0.5, 5);
+    expect(backing[13_750]).toBeCloseTo(0.25, 2);
+    expect(Math.abs(backing.at(-1) ?? 1)).toBeLessThan(1e-3);
+    vi.unstubAllGlobals();
   });
 
   it('downsamples stereo 44.1 kHz / 48 kHz to exact 16 kHz mono length while preserving low-band tone', () => {
@@ -368,6 +385,68 @@ describe('separator.ts — DSP chunk contract and worker protocol', () => {
   });
 });
 
+describe('running on phones — device detection and short model windows', () => {
+  const ua = {
+    iphone: 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Mobile/15E148 Safari/604.1',
+    iphoneChrome: 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/150.0 Mobile/15E148 Safari/604.1',
+    macSafari: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15',
+    macChrome: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0 Safari/537.36',
+    android: 'Mozilla/5.0 (Linux; Android 16; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0 Mobile Safari/537.36',
+    firefox: 'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0',
+  };
+  it.each([
+    ['iPhone Safari', ua.iphone, 5, true, false, 64],
+    ['iPhone Chrome', ua.iphoneChrome, 5, true, false, 64],
+    ['iPad posing as a Mac', ua.macSafari, 5, true, false, 64],
+    ['Mac Safari', ua.macSafari, 0, false, false, 256],
+    ['Mac Chrome', ua.macChrome, 0, false, true, 256],
+    ['Android Chrome', ua.android, 5, false, true, 64],
+    ['Firefox', ua.firefox, 0, false, true, 256],
+  ])('%s', (_name, userAgent, maxTouchPoints, isIos, canUseWebGpuRuntime, mdxFrames) => {
+    expect(detectDevice({ userAgent, maxTouchPoints })).toEqual({ isIos, canUseWebGpuRuntime, mdxFrames });
+  });
+
+  it('rewrites only the declared window length, and leaves an unexpected model alone', () => {
+    const dims = [0x0a, 0x03, 0x08, 0x80, 0x18, 0x0a, 0x03, 0x08, 0x80, 0x02];
+    const model = new Uint8Array([7, 0x0a, ...dims, 1, 2, ...dims, 3]);
+    const expected = model.slice();
+    for (const at of [10, 22]) expected.set([0xc0, 0x00], at);
+    expect(setMdxModelFrames(model, 64)).toBe(64);
+    expect(model).toEqual(expected);
+
+    const other = new Uint8Array([7, ...dims, 3]);
+    const before = other.slice();
+    expect(setMdxModelFrames(other, 64)).toBe(256);
+    expect(other).toEqual(before);
+  });
+
+  it('gets the original audio back through 64-frame windows', async () => {
+    const samples = MDX_SAMPLE_RATE * 4;
+    // Above the three lowest bins, which the model always drops.
+    const left = Float32Array.from({ length: samples }, (_, i) => 0.4 * Math.sin((2 * Math.PI * 440 * i) / MDX_SAMPLE_RATE));
+    const right = Float32Array.from({ length: samples }, (_, i) => 0.3 * Math.sin((2 * Math.PI * 1200 * i) / MDX_SAMPLE_RATE));
+    let windows = 0;
+    const out = await runMdxSegmented(
+      left,
+      right,
+      async (l, r) => {
+        windows += 1;
+        expect(l).toHaveLength(mdxWindowSamples(MDX_SHORT_DIM_T));
+        return mdxStftInverse(mdxStftForward(l, r, true, MDX_SHORT_DIM_T), MDX_SHORT_DIM_T);
+      },
+      0.25,
+      1,
+      mdxWindowSamples(MDX_SHORT_DIM_T),
+    );
+    expect(windows).toBeGreaterThan(2);
+    let worst = 0;
+    for (let i = 4000; i < samples - 4000; i++) {
+      worst = Math.max(worst, Math.abs((out.left[i] ?? 0) - (left[i] ?? 0)), Math.abs((out.right[i] ?? 0) - (right[i] ?? 0)));
+    }
+    expect(worst).toBeLessThan(1e-3);
+  });
+});
+
 describe('mediaFile.ts — song IDs and separation windows', () => {
   it('derives the same ID from the same bytes and a different ID when any sampled part changes', async () => {
     const bytes = new Uint8Array(5 * 1024 * 1024).map((_, i) => (i * 31) % 251);
@@ -382,45 +461,6 @@ describe('mediaFile.ts — song IDs and separation windows', () => {
     }
     expect(await computeFileSongId(new Blob([bytes, new Uint8Array(1)]))).not.toBe(id);
     expect(await computeFileSongId(new Blob([new Uint8Array(3)]))).toMatch(/^file-/);
-  });
-
-  it('stitches back to the original at every length, with no fade at the start or end', () => {
-    const sr = 1000;
-    const windowSamples = 8 * sr;
-    const overlapSamples = 1.5 * sr;
-    const hop = windowSamples - overlapSamples;
-    // Lengths on both sides of each boundary, where a short tail could break the crossfade.
-    for (const total of [1, 400, windowSamples, windowSamples + 1, windowSamples + overlapSamples,
-      windowSamples + overlapSamples + 1, windowSamples + hop, 21_000, 60_123]) {
-      const mix = Float32Array.from({ length: total }, (_, i) => 0.5 + 0.4 * Math.sin(i / 7));
-      const stitcher = new OverlapAddStitcher(sr, 1.5, 1);
-      const spans = planSongChunks(total, windowSamples, overlapSamples);
-      expect(spans.filter((span) => span.isLast)).toHaveLength(1);
-      for (const [index, span] of spans.entries()) {
-        const part = mix.slice(span.start, span.end);
-        stitcher.appendChunk(
-          {
-            index,
-            startSec: span.start / sr,
-            durationSec: part.length / sr,
-            sampleRate: sr,
-            instrumentalLeft: part,
-            instrumentalRight: part,
-            vocalLeft: part,
-            vocalRight: part,
-            vocalMono16k: new Float32Array(0),
-            modelId: 'dsp-midside',
-            inferenceMs: 0,
-          },
-          span.isLast,
-        );
-      }
-      expect(stitcher.getStitchedLength()).toBe(total);
-      const out = stitcher.sliceRange(0, total).instrumentalLeft;
-      const worst = out.reduce((max, v, i) => Math.max(max, Math.abs(v - (mix[i] ?? 0))), 0);
-      expect(worst, `total=${total}`).toBeLessThan(1e-5);
-    }
-    expect(planSongChunks(0, windowSamples, overlapSamples)).toEqual([]);
   });
 });
 

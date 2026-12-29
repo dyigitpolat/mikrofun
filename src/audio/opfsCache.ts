@@ -7,6 +7,7 @@
  * Gracefully degrades to a safe no-op in private browsing or non-OPFS test environments.
  */
 
+import type { TrackAudioBuffers } from './playbackEngine';
 import type { OpfsWriteRequest, OpfsWriteResponse } from './opfsWriter.worker';
 import type {
   CachedSongEntry,
@@ -21,6 +22,8 @@ const META_FILE = 'meta.json';
 const INST_FILE = 'instrumental.f32';
 const VOC_FILE = 'vocals.f32';
 const VIDEO_FILE = 'video.bin';
+const BYTES_PER_STEREO_SAMPLE = 8;
+const STEM_BLOCK_SAMPLES = 1 << 19;
 
 /** Narrow extension covering OPFS directory iteration under standard TS DOM libs. */
 interface IterableDirectoryHandle extends FileSystemDirectoryHandle {
@@ -43,11 +46,7 @@ export interface CachedSongSaveInput {
 /** Full payload restored from OPFS for instant karaoke playback. */
 export interface CachedSongData {
   readonly entry: CachedSongEntry;
-  readonly sampleRate: number;
-  readonly instrumentalLeft: Float32Array;
-  readonly instrumentalRight: Float32Array;
-  readonly vocalLeft: Float32Array;
-  readonly vocalRight: Float32Array;
+  readonly buffers: TrackAudioBuffers;
   readonly lyrics?: LyricsTrack;
   readonly pitchBars?: readonly NoteBar[];
   /** The uploaded video, for the stage backdrop. */
@@ -72,25 +71,45 @@ export function buildCacheKey(videoId: string, modelId?: SeparationModelId): str
   return `${safeId}__${safeModel}`;
 }
 
-function interleaveStereo(left: Float32Array, right: Float32Array): Float32Array<ArrayBuffer> {
-  const n = Math.min(left.length, right.length);
-  const interleaved = new Float32Array(n * 2);
-  for (let i = 0; i < n; i++) {
-    interleaved[i * 2] = left[i] ?? 0;
-    interleaved[i * 2 + 1] = right[i] ?? 0;
+/** Interleave two channels into one binary blob, in blocks so the copies stay short-lived. */
+function interleavedBlob(left: Float32Array, right: Float32Array): Blob {
+  const total = Math.min(left.length, right.length);
+  const parts: Blob[] = [];
+  for (let start = 0; start < total; start += STEM_BLOCK_SAMPLES) {
+    const n = Math.min(STEM_BLOCK_SAMPLES, total - start);
+    const block = new Float32Array(n * 2);
+    for (let i = 0; i < n; i++) {
+      block[i * 2] = left[start + i] ?? 0;
+      block[i * 2 + 1] = right[start + i] ?? 0;
+    }
+    parts.push(new Blob([block]));
   }
-  return interleaved;
+  return new Blob(parts);
 }
 
-function deinterleaveStereo(interleaved: Float32Array): { left: Float32Array; right: Float32Array } {
-  const n = Math.floor(interleaved.length / 2);
-  const left = new Float32Array(n);
-  const right = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    left[i] = interleaved[i * 2] ?? 0;
-    right[i] = interleaved[i * 2 + 1] ?? 0;
+/** Read a stored stem straight into a playable buffer, in blocks. */
+async function readStem(
+  dir: FileSystemDirectoryHandle,
+  name: string,
+  sampleRate: number
+): Promise<AudioBuffer> {
+  const file = await (await dir.getFileHandle(name)).getFile();
+  const total = Math.floor(file.size / BYTES_PER_STEREO_SAMPLE);
+  const buffer = new AudioBuffer({ numberOfChannels: 2, length: Math.max(1, total), sampleRate });
+  const left = buffer.getChannelData(0);
+  const right = buffer.getChannelData(1);
+  for (let start = 0; start < total; start += STEM_BLOCK_SAMPLES) {
+    const end = Math.min(total, start + STEM_BLOCK_SAMPLES);
+    const bytes = await file
+      .slice(start * BYTES_PER_STEREO_SAMPLE, end * BYTES_PER_STEREO_SAMPLE)
+      .arrayBuffer();
+    const block = new Float32Array(bytes);
+    for (let i = 0; i < end - start; i++) {
+      left[start + i] = block[i * 2] ?? 0;
+      right[start + i] = block[i * 2 + 1] ?? 0;
+    }
   }
-  return { left, right };
+  return buffer;
 }
 
 /** Write one file inside `songDir` (`<rootName>/<cacheKey>/<name>`) and return its size in bytes. */
@@ -206,6 +225,41 @@ export class SongOpfsCache {
     });
   }
 
+  /**
+   * Replace the lyrics and melody bars of a saved song without rewriting its audio.
+   * Returns `false` when the song is not saved.
+   */
+  updateLyrics(
+    songId: string,
+    modelId: SeparationModelId,
+    lyrics: LyricsTrack,
+    pitchBars: readonly NoteBar[]
+  ): Promise<boolean> {
+    return this.enqueueWrite(async () => {
+      const root = await this.openRootDir(false);
+      const songDir = await root
+        ?.getDirectoryHandle(buildCacheKey(songId, modelId))
+        .catch(() => null);
+      const envelope = songDir ? await this.readMetaEnvelope(songDir) : null;
+      if (!songDir || !envelope) {
+        return false;
+      }
+      const updated: StoredMetaEnvelope = {
+        ...envelope,
+        entry: {
+          ...envelope.entry,
+          cachedAtMs: Date.now(),
+          hasPitchBars: pitchBars.length > 0,
+          hasLyrics: lyrics.lines.length > 0 || lyrics.plainLyrics.length > 0,
+        },
+        lyrics,
+        pitchBars,
+      };
+      await writeFile(this.rootName, songDir, META_FILE, new Blob([JSON.stringify(updated)]));
+      return true;
+    });
+  }
+
   private enqueueWrite<T>(write: () => Promise<T>): Promise<T> {
     const result = this.writeQueue.then(write);
     this.writeQueue = result.catch(() => undefined);
@@ -221,12 +275,21 @@ export class SongOpfsCache {
     const cacheKey = buildCacheKey(input.metadata.id, input.modelId);
     const songDir = await root.getDirectoryHandle(cacheKey, { create: true });
 
-    const instInterleaved = interleaveStereo(input.instrumentalLeft, input.instrumentalRight);
-    const vocInterleaved = interleaveStereo(input.vocalLeft, input.vocalRight);
     const numSamples = Math.min(input.instrumentalLeft.length, input.vocalLeft.length);
 
-    const instBytes = await writeFile(this.rootName, songDir, INST_FILE, new Blob([instInterleaved]));
-    const vocBytes = await writeFile(this.rootName, songDir, VOC_FILE, new Blob([vocInterleaved]));
+    // One stem at a time: each interleaved copy is as large as the stem itself.
+    const instBytes = await writeFile(
+      this.rootName,
+      songDir,
+      INST_FILE,
+      interleavedBlob(input.instrumentalLeft, input.instrumentalRight)
+    );
+    const vocBytes = await writeFile(
+      this.rootName,
+      songDir,
+      VOC_FILE,
+      interleavedBlob(input.vocalLeft, input.vocalRight)
+    );
 
     const provisionalEntry: CachedSongEntry = {
       cacheKey,
@@ -304,19 +367,13 @@ export class SongOpfsCache {
       if (!envelope) {
         return null;
       }
-      const instBuf = await readBinaryFile(songDir, INST_FILE);
-      const vocBuf = await readBinaryFile(songDir, VOC_FILE);
       const video = await getFileIfExists(songDir, VIDEO_FILE);
-      const inst = deinterleaveStereo(new Float32Array(instBuf));
-      const voc = deinterleaveStereo(new Float32Array(vocBuf));
+      const instrumental = await readStem(songDir, INST_FILE, envelope.sampleRate);
+      const vocals = await readStem(songDir, VOC_FILE, envelope.sampleRate);
 
       return {
         entry: envelope.entry,
-        sampleRate: envelope.sampleRate,
-        instrumentalLeft: inst.left,
-        instrumentalRight: inst.right,
-        vocalLeft: voc.left,
-        vocalRight: voc.right,
+        buffers: { instrumental, vocals },
         ...(envelope.lyrics ? { lyrics: envelope.lyrics } : {}),
         ...(envelope.pitchBars ? { pitchBars: envelope.pitchBars } : {}),
         ...(video && video.size > 0

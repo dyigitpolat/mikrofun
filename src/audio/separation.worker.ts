@@ -15,6 +15,7 @@ import type {
   SeparatedChunk,
   SeparationModelId,
 } from '../types/karaoke';
+import { setMdxModelFrames } from './mdxModelPatch';
 import {
   DEFAULT_MDX_VOC_FT_URLS,
   MDX_COMPENSATE,
@@ -24,6 +25,7 @@ import {
   MDX_SAMPLE_RATE,
   mdxStftForward,
   mdxStftInverse,
+  mdxWindowSamples,
   resampleStereo,
   runMdxSegmented,
 } from './mdxStft';
@@ -40,6 +42,7 @@ import {
 
 const DOWNLOAD_PROGRESS_THROTTLE_MS = 100;
 const MODEL_CACHE_NAME = 'mikrofun-models-v1';
+const UNKNOWN_SIZE_BUFFER_BYTES = 8 * 1024 * 1024;
 
 /** Requests posted from `ChunkSeparator` to this worker. */
 export type SeparationWorkerRequest =
@@ -49,6 +52,8 @@ export type SeparationWorkerRequest =
       readonly modelId: SeparationModelId;
       readonly modelUrl?: string;
       readonly preferWebGpu: boolean;
+      /** Preferred MDX window length in STFT frames (default: 256). */
+      readonly mdxFrames?: number;
     }
   | {
       readonly type: 'separate';
@@ -123,6 +128,7 @@ let activeModelId: SeparationModelId = 'dsp-midside';
 let activeOnnxArch: OnnxModelArch = 'waveform-3d';
 let activeModelUrl: string | null = null;
 let activeProvider: 'webgpu' | 'wasm' = 'wasm';
+let activeMdxFrames = MDX_DIM_T;
 let ortSession: OrtSessionLike | null = null;
 let ortTensorCtor: (new (type: 'float32', data: Float32Array, dims: readonly number[]) => OrtTensorLike) | null = null;
 
@@ -198,8 +204,7 @@ async function tryStoreInModelCache(
     return;
   }
   try {
-    const standaloneBuffer = modelBytes.slice().buffer;
-    const response = new Response(standaloneBuffer, {
+    const response = new Response(modelBytes as Uint8Array<ArrayBuffer>, {
       status: 200,
       headers: {
         'Content-Type': 'application/octet-stream',
@@ -247,7 +252,8 @@ async function fetchSingleUrlWithProgress(
   }
 
   const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
+  // Fill one buffer in place: collecting chunks and joining them would briefly hold the model twice.
+  let modelBytes = new Uint8Array(totalBytes ?? UNKNOWN_SIZE_BUFFER_BYTES);
   let loadedBytes = 0;
   let lastEmitMs = performance.now();
   let lastEmittedBytes = 0;
@@ -260,7 +266,12 @@ async function fetchSingleUrlWithProgress(
     if (!value || value.byteLength === 0) {
       continue;
     }
-    chunks.push(value);
+    if (loadedBytes + value.byteLength > modelBytes.byteLength) {
+      const grown = new Uint8Array(Math.max(modelBytes.byteLength * 2, loadedBytes + value.byteLength));
+      grown.set(modelBytes.subarray(0, loadedBytes));
+      modelBytes = grown;
+    }
+    modelBytes.set(value, loadedBytes);
     loadedBytes += value.byteLength;
 
     const now = performance.now();
@@ -292,13 +303,7 @@ async function fetchSingleUrlWithProgress(
     });
   }
 
-  const modelBytes = new Uint8Array(loadedBytes);
-  let offset = 0;
-  for (const part of chunks) {
-    modelBytes.set(part, offset);
-    offset += part.byteLength;
-  }
-  return modelBytes;
+  return loadedBytes === modelBytes.byteLength ? modelBytes : modelBytes.slice(0, loadedBytes);
 }
 
 /**
@@ -362,7 +367,7 @@ function detectOnnxArchitecture(session: OrtSessionLike, modelId: SeparationMode
       shape.length === 4 &&
       shape[1] === 4 &&
       shape[2] === MDX_DIM_F &&
-      shape[3] === MDX_DIM_T
+      (shape[3] === MDX_DIM_T || shape[3] === activeMdxFrames)
     ) {
       return 'mdx-4d';
     }
@@ -422,6 +427,28 @@ function runMidSideDsp(chunk: AudioChunk, modelId: SeparationModelId): Separated
   };
 }
 
+/**
+ * Free a large buffer right away. Dropping the last reference is not enough on phones: the tab can
+ * hit its memory limit before the garbage collector gets around to it.
+ */
+function freeBuffer(bytes: Uint8Array): void {
+  const { port1, port2 } = new MessageChannel();
+  port1.postMessage(null, [bytes.buffer as ArrayBuffer]);
+  port1.close();
+  port2.close();
+}
+
+/**
+ * Load ONNX Runtime. The CPU-only build is half the download, and unlike the WebGPU build it does
+ * not exhaust memory in Safari.
+ */
+async function loadOrt(webGpu: boolean): Promise<typeof import('onnxruntime-web')> {
+  const ort = webGpu ? await import('onnxruntime-web') : await import('onnxruntime-web/wasm');
+  // Single-threaded WASM avoids SharedArrayBuffer errors on static hosts without COOP/COEP headers (e.g. GitHub Pages).
+  ort.env.wasm.numThreads = 1;
+  return ort;
+}
+
 async function releaseSession(): Promise<void> {
   if (!ortSession) {
     return;
@@ -439,7 +466,8 @@ async function handleInit(
   requestId: number,
   modelId: SeparationModelId,
   modelUrl: string | undefined,
-  preferWebGpu: boolean
+  preferWebGpu: boolean,
+  mdxFrames: number
 ): Promise<void> {
   await releaseSession();
 
@@ -466,9 +494,11 @@ async function handleInit(
   }
 
   const modelBytes = await loadModelBytesWithCacheAndMirrors(requestId, modelUrl);
-  const ort = await import('onnxruntime-web');
-  // Single-threaded WASM avoids SharedArrayBuffer errors on static hosts without COOP/COEP headers (e.g. GitHub Pages).
-  ort.env.wasm.numThreads = 1;
+  activeMdxFrames =
+    modelId === 'mdx-voc-ft-webgpu' && mdxFrames !== MDX_DIM_T
+      ? setMdxModelFrames(modelBytes, mdxFrames)
+      : MDX_DIM_T;
+  const ort = await loadOrt(preferWebGpu);
 
   const providers: ('webgpu' | 'wasm')[] = preferWebGpu ? ['webgpu', 'wasm'] : ['wasm'];
   let chosenProvider: 'webgpu' | 'wasm' = 'wasm';
@@ -505,10 +535,12 @@ async function handleInit(
     }
   }
 
+  const modelSize = modelBytes.byteLength;
+  freeBuffer(modelBytes);
   postInitProgress(requestId, {
     phase: 'ready',
-    loadedBytes: modelBytes.byteLength,
-    totalBytes: modelBytes.byteLength,
+    loadedBytes: modelSize,
+    totalBytes: modelSize,
     percent: 100,
     executionProvider: chosenProvider,
     message:
@@ -545,8 +577,8 @@ async function runMdxChunk(
     stereo44k.left,
     stereo44k.right,
     async (segLeft, segRight) => {
-      const specIn = mdxStftForward(segLeft, segRight, true);
-      const inputTensor = new TensorCtor('float32', specIn, [1, 4, MDX_DIM_F, MDX_DIM_T]);
+      const specIn = mdxStftForward(segLeft, segRight, true, activeMdxFrames);
+      const inputTensor = new TensorCtor('float32', specIn, [1, 4, MDX_DIM_F, activeMdxFrames]);
       let rawOut: OrtTensorLike | undefined;
       try {
         const outputs = await session.run({ [inputName]: inputTensor });
@@ -556,14 +588,15 @@ async function runMdxChunk(
         }
         const outFloat =
           rawOut.data instanceof Float32Array ? rawOut.data : Float32Array.from(rawOut.data);
-        return mdxStftInverse(outFloat);
+        return mdxStftInverse(outFloat, activeMdxFrames);
       } finally {
         inputTensor.dispose?.();
         rawOut?.dispose?.();
       }
     },
     MDX_DEFAULT_OVERLAP,
-    MDX_COMPENSATE
+    MDX_COMPENSATE,
+    mdxWindowSamples(activeMdxFrames)
   );
 
   if (chunk.sampleRate === MDX_SAMPLE_RATE && voc44k.left.length === n) {
@@ -631,10 +664,15 @@ async function runOnnxChunkWithFallback(requestId: number, chunk: AudioChunk): P
       throw error;
     }
     const modelBytes = await loadModelBytesWithCacheAndMirrors(requestId, activeModelUrl);
-    const ort = await import('onnxruntime-web');
+    if (activeMdxFrames !== MDX_DIM_T) {
+      setMdxModelFrames(modelBytes, activeMdxFrames);
+    }
+    const ort = await loadOrt(false);
     await ortSession?.release().catch(() => undefined);
     const session = await ort.InferenceSession.create(modelBytes, { executionProviders: ['wasm'] });
+    freeBuffer(modelBytes);
     ortSession = session as unknown as OrtSessionLike;
+    ortTensorCtor = ort.Tensor as unknown as typeof ortTensorCtor;
     activeProvider = 'wasm';
     return runOnnxChunk(chunk);
   }
@@ -716,7 +754,13 @@ workerScope.onmessage = (event: MessageEvent<SeparationWorkerRequest>) => {
   void (async () => {
     try {
       if (msg.type === 'init') {
-        await handleInit(msg.requestId, msg.modelId, msg.modelUrl, msg.preferWebGpu);
+        await handleInit(
+          msg.requestId,
+          msg.modelId,
+          msg.modelUrl,
+          msg.preferWebGpu,
+          msg.mdxFrames ?? MDX_DIM_T
+        );
       } else if (msg.type === 'separate') {
         const result = ortSession
           ? await runOnnxChunkWithFallback(msg.requestId, msg.chunk)

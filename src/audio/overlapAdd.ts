@@ -50,151 +50,94 @@ export function createCrossfadeWindow(
   return window;
 }
 
-/** Stitched stereo buffers returned by `OverlapAddStitcher.sliceRange`. */
-export interface StitchedStereoSlice {
-  readonly sampleRate: number;
-  readonly instrumentalLeft: Float32Array;
-  readonly instrumentalRight: Float32Array;
-  readonly vocalLeft: Float32Array;
-  readonly vocalRight: Float32Array;
-}
-
 /**
- * Incrementally stitches overlapping `SeparatedChunk`s into continuous stereo
- * instrumental and vocal timelines using Hann overlap-add crossfading.
+ * Builds a song's vocal and backing stems from overlapping separated chunks.
+ *
+ * Only the vocals are stitched. The crossfades sum to exactly 1, so the backing track is the
+ * original minus the stitched vocals, and it is computed inside the original's own buffer at the
+ * end. That keeps a long song in memory twice (original + vocals) rather than four times, which
+ * phones cannot afford.
  */
-export class OverlapAddStitcher {
-  private readonly sampleRate: number;
+export class StemBuilder {
+  private readonly song: AudioBuffer;
+  private readonly vocals: AudioBuffer;
   private readonly overlapSamples: number;
-  private capacity: number;
-  private totalSamples = 0;
   private chunkCount = 0;
+  private finishedSamples = 0;
 
-  private instLeft: Float32Array;
-  private instRight: Float32Array;
-  private vocLeft: Float32Array;
-  private vocRight: Float32Array;
-
-  constructor(sampleRate: number, overlapSec: number, initialDurationSec = 60) {
-    this.sampleRate = sampleRate;
-    this.overlapSamples = Math.max(0, Math.round(overlapSec * sampleRate));
-    this.capacity = Math.max(sampleRate, Math.round(initialDurationSec * sampleRate));
-
-    this.instLeft = new Float32Array(this.capacity);
-    this.instRight = new Float32Array(this.capacity);
-    this.vocLeft = new Float32Array(this.capacity);
-    this.vocRight = new Float32Array(this.capacity);
-  }
-
-  /** Ensure internal backing arrays can hold at least `requiredLength` samples. */
-  private ensureCapacity(requiredLength: number): void {
-    if (requiredLength <= this.capacity) {
-      return;
-    }
-    let nextCapacity = this.capacity;
-    while (nextCapacity < requiredLength) {
-      nextCapacity *= 2;
-    }
-    this.instLeft = growBuffer(this.instLeft, nextCapacity);
-    this.instRight = growBuffer(this.instRight, nextCapacity);
-    this.vocLeft = growBuffer(this.vocLeft, nextCapacity);
-    this.vocRight = growBuffer(this.vocRight, nextCapacity);
-    this.capacity = nextCapacity;
+  /** `song` must be stereo. It is overwritten by `finish()`. */
+  constructor(song: AudioBuffer, overlapSec: number) {
+    this.song = song;
+    this.overlapSamples = Math.max(0, Math.round(overlapSec * song.sampleRate));
+    this.vocals = createStereoBuffer(song.length, song.sampleRate);
   }
 
   /**
-   * Append a separated chunk at its `startSec` offset using Hann overlap-add.
-   * The first chunk skips fade-in so the song opening preserves full attack energy.
+   * Add a chunk's vocals at its `startSec` using Hann overlap-add. The first chunk skips its
+   * fade-in and the last its fade-out, so the song's opening and ending keep their full level.
    */
-  appendChunk(chunk: SeparatedChunk, isLastChunk = false): void {
-    const chunkLen = Math.min(
-      chunk.instrumentalLeft.length,
-      chunk.instrumentalRight.length,
+  addChunk(chunk: SeparatedChunk, isLastChunk: boolean): void {
+    const start = Math.max(0, Math.round(chunk.startSec * this.song.sampleRate));
+    const length = Math.min(
       chunk.vocalLeft.length,
-      chunk.vocalRight.length
+      chunk.vocalRight.length,
+      this.song.length - start
     );
-    if (chunkLen === 0) {
+    if (length <= 0) {
       return;
     }
-
-    const startSample = Math.max(0, Math.round(chunk.startSec * this.sampleRate));
-    const endSample = startSample + chunkLen;
-    this.ensureCapacity(endSample);
-
-    const isFirstChunk = this.chunkCount === 0 && startSample === 0;
-    const win = createCrossfadeWindow(chunkLen, this.overlapSamples, isFirstChunk, isLastChunk);
-
-    for (let i = 0; i < chunkLen; i++) {
-      const w = win[i] ?? 1.0;
-      const dst = startSample + i;
-      this.instLeft[dst] = (this.instLeft[dst] ?? 0) + (chunk.instrumentalLeft[i] ?? 0) * w;
-      this.instRight[dst] = (this.instRight[dst] ?? 0) + (chunk.instrumentalRight[i] ?? 0) * w;
-      this.vocLeft[dst] = (this.vocLeft[dst] ?? 0) + (chunk.vocalLeft[i] ?? 0) * w;
-      this.vocRight[dst] = (this.vocRight[dst] ?? 0) + (chunk.vocalRight[i] ?? 0) * w;
-    }
-
-    this.totalSamples = Math.max(this.totalSamples, endSample);
+    const isFirstChunk = this.chunkCount === 0 && start === 0;
+    const window = createCrossfadeWindow(length, this.overlapSamples, isFirstChunk, isLastChunk);
+    const channels = [chunk.vocalLeft, chunk.vocalRight];
+    channels.forEach((source, channel) => {
+      const target = this.vocals.getChannelData(channel);
+      for (let i = 0; i < length; i++) {
+        target[start + i] = (target[start + i] ?? 0) + (source[i] ?? 0) * (window[i] ?? 1);
+      }
+    });
+    this.finishedSamples = Math.max(this.finishedSamples, start + length);
     this.chunkCount += 1;
   }
 
-  /** Total written samples across all appended chunks (including trailing overlap tail). */
-  getStitchedLength(): number {
-    return this.totalSamples;
-  }
-
-  /** Number of samples whose overlap-add window is complete (excludes trailing fade-out). */
-  getStableLength(): number {
-    return Math.max(0, this.totalSamples - this.overlapSamples);
-  }
-
-  getSampleRate(): number {
-    return this.sampleRate;
-  }
-
-  /** Extract a copied `[startSample, endSample)` slice of both stereo stems. */
-  sliceRange(startSample: number, endSample: number): StitchedStereoSlice {
-    const clampedStart = Math.max(0, Math.min(startSample, this.totalSamples));
-    const clampedEnd = Math.max(clampedStart, Math.min(endSample, this.totalSamples));
-
-    return {
-      sampleRate: this.sampleRate,
-      instrumentalLeft: this.instLeft.slice(clampedStart, clampedEnd),
-      instrumentalRight: this.instRight.slice(clampedStart, clampedEnd),
-      vocalLeft: this.vocLeft.slice(clampedStart, clampedEnd),
-      vocalRight: this.vocRight.slice(clampedStart, clampedEnd),
-    };
-  }
-
-  /** Materialize the full stitched instrumental and vocal stems as Web Audio `AudioBuffer`s. */
-  toAudioBuffers(ctx: BaseAudioContext): { instrumental: AudioBuffer; vocals: AudioBuffer } {
-    const length = Math.max(1, this.totalSamples);
-    const instrumental = ctx.createBuffer(2, length, this.sampleRate);
-    const vocals = ctx.createBuffer(2, length, this.sampleRate);
-
-    if (this.totalSamples > 0) {
-      instrumental.getChannelData(0).set(this.instLeft.subarray(0, this.totalSamples));
-      instrumental.getChannelData(1).set(this.instRight.subarray(0, this.totalSamples));
-      vocals.getChannelData(0).set(this.vocLeft.subarray(0, this.totalSamples));
-      vocals.getChannelData(1).set(this.vocRight.subarray(0, this.totalSamples));
+  /**
+   * Return the finished stems. If separation stopped early they end there, fading out over the
+   * final crossfade. The builder must not be used afterwards.
+   */
+  finish(): { instrumental: AudioBuffer; vocals: AudioBuffer } {
+    if (this.finishedSamples >= this.song.length) {
+      subtractInPlace(this.song, this.vocals);
+      return { instrumental: this.song, vocals: this.vocals };
     }
 
+    const length = Math.max(1, this.finishedSamples);
+    const instrumental = createStereoBuffer(length, this.song.sampleRate);
+    const vocals = createStereoBuffer(length, this.song.sampleRate);
+    const window = createCrossfadeWindow(length, this.overlapSamples, true, false);
+    for (let channel = 0; channel < 2; channel++) {
+      vocals.getChannelData(channel).set(this.vocals.getChannelData(channel).subarray(0, length));
+      const source = this.song.getChannelData(channel);
+      const target = instrumental.getChannelData(channel);
+      for (let i = 0; i < length; i++) {
+        target[i] = (source[i] ?? 0) * (window[i] ?? 1);
+      }
+    }
+    subtractInPlace(instrumental, vocals);
     return { instrumental, vocals };
-  }
-
-  reset(): void {
-    this.instLeft.fill(0);
-    this.instRight.fill(0);
-    this.vocLeft.fill(0);
-    this.vocRight.fill(0);
-    this.totalSamples = 0;
-    this.chunkCount = 0;
   }
 }
 
-function growBuffer(src: Float32Array, newLength: number): Float32Array {
-  const next = new Float32Array(newLength);
-  next.set(src);
-  return next;
+function subtractInPlace(target: AudioBuffer, amount: AudioBuffer): void {
+  for (let channel = 0; channel < 2; channel++) {
+    const from = target.getChannelData(channel);
+    const minus = amount.getChannelData(channel);
+    for (let i = 0; i < from.length; i++) {
+      from[i] = (from[i] ?? 0) - (minus[i] ?? 0);
+    }
+  }
+}
+
+function createStereoBuffer(length: number, sampleRate: number): AudioBuffer {
+  return new AudioBuffer({ numberOfChannels: 2, length, sampleRate });
 }
 
 /**

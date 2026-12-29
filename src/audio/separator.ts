@@ -18,6 +18,7 @@ import type {
   SeparatedChunk,
   SeparationModelId,
 } from '../types/karaoke';
+import { detectDevice } from './deviceProfile';
 import { downsampleStereoTo16kMono } from './overlapAdd';
 import type { SeparationWorkerRequest, SeparationWorkerResponse } from './separation.worker';
 
@@ -27,9 +28,9 @@ interface NavigatorWithGpu {
   };
 }
 
-/** Detect whether the current browser exposes a working WebGPU adapter. */
+/** Detect whether the current browser exposes a WebGPU adapter that the model can safely use. */
 export async function isWebGpuAvailable(): Promise<boolean> {
-  if (typeof navigator === 'undefined') {
+  if (typeof navigator === 'undefined' || !detectDevice().canUseWebGpuRuntime) {
     return false;
   }
   const nav = navigator as unknown as NavigatorWithGpu;
@@ -92,6 +93,8 @@ export interface SeparatorInitOptions {
   readonly modelUrl?: string;
   /** Prefer WebGPU over WASM when available (default: `true`). */
   readonly preferWebGpu?: boolean;
+  /** MDX window length in STFT frames (default: 256). Shorter windows need less memory. */
+  readonly mdxFrames?: number;
   /** Optional progress callback invoked while downloading, compiling, or finalizing the model. */
   readonly onProgress?: (progress: ModelLoadProgress) => void;
 }
@@ -181,6 +184,7 @@ export class ChunkSeparator {
         modelId: options.modelId,
         modelUrl: options.modelUrl,
         preferWebGpu,
+        ...(options.mdxFrames !== undefined ? { mdxFrames: options.mdxFrames } : {}),
       },
       undefined,
       options.onProgress

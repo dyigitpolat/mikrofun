@@ -1,9 +1,6 @@
-/**
- * Works out what song an uploaded file is, finds its lyrics, and turns saved PCM stems back
- * into playable buffers. Used by `SongImportController`.
- */
+/** Works out what song an uploaded file is and finds its lyrics. Used by `SongImportController`. */
 
-import type { CachedSongData, MediaFileInfo, TrackAudioBuffers } from '../audio';
+import type { MediaFileInfo } from '../audio';
 import { cleanYouTubeTitle, detectScriptLanguageHint, lookupLyrics } from '../lyrics';
 import type {
   LyricMatchCandidate,
@@ -75,22 +72,4 @@ export async function resolveSongLyrics(metadata: SongMetadata): Promise<Resolve
     lyricConfidence: lookup.confidence,
     lyricCandidates: lookup.candidates,
   };
-}
-
-/** Convert stereo Float32 OPFS PCM arrays into Web Audio `TrackAudioBuffers`. */
-export async function materializeCachedBuffers(cached: CachedSongData): Promise<TrackAudioBuffers> {
-  const ctx = new AudioContext({ latencyHint: 'interactive' });
-  try {
-    const length = Math.max(1, cached.instrumentalLeft.length);
-    const instrumental = ctx.createBuffer(2, length, cached.sampleRate);
-    instrumental.getChannelData(0).set(cached.instrumentalLeft);
-    instrumental.getChannelData(1).set(cached.instrumentalRight);
-
-    const vocals = ctx.createBuffer(2, length, cached.sampleRate);
-    vocals.getChannelData(0).set(cached.vocalLeft);
-    vocals.getChannelData(1).set(cached.vocalRight);
-    return { instrumental, vocals };
-  } finally {
-    await ctx.close().catch(() => undefined);
-  }
 }

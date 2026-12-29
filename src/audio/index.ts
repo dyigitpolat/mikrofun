@@ -20,15 +20,12 @@ export {
   inspectMediaFile,
   planSongChunks,
 } from './mediaFile';
-export type { DecodedSong, MediaFileInfo, SongChunkSpan } from './mediaFile';
+export type { MediaFileInfo, SongChunkSpan } from './mediaFile';
 
-export {
-  OverlapAddStitcher,
-  createCrossfadeWindow,
-  downsampleStereoTo16kMono,
-} from './overlapAdd';
-export type { StitchedStereoSlice } from './overlapAdd';
+export { StemBuilder, createCrossfadeWindow, downsampleStereoTo16kMono } from './overlapAdd';
 
+export { detectDevice } from './deviceProfile';
+export type { DeviceProfile } from './deviceProfile';
 export { ChunkSeparator, isWebGpuAvailable, separateMidSideChunk } from './separator';
 export type { SeparatorInitOptions, SeparatorStatus } from './separator';
 export type { SeparationWorkerRequest, SeparationWorkerResponse } from './separation.worker';
@@ -44,11 +41,13 @@ export {
   MDX_HOP_LENGTH,
   MDX_N_FFT,
   MDX_SAMPLE_RATE,
+  MDX_SHORT_DIM_T,
   MDX_TRIM,
   fft7680,
   ifft7680,
   mdxStftForward,
   mdxStftInverse,
+  mdxWindowSamples,
   resampleChannelCubic,
   resampleStereo,
   runMdxSegmented,

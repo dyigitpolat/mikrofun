@@ -29,14 +29,6 @@ export interface MediaFileInfo {
   readonly coverUrl?: string;
 }
 
-/** Decoded stereo song audio. */
-export interface DecodedSong {
-  readonly left: Float32Array;
-  readonly right: Float32Array;
-  readonly sampleRate: number;
-  readonly durationSec: number;
-}
-
 /** One separation window, in samples. */
 export interface SongChunkSpan {
   readonly start: number;
@@ -116,7 +108,7 @@ export async function inspectMediaFile(file: File): Promise<MediaFileInfo> {
 }
 
 /** Decode a file's audio to 44.1 kHz stereo (the separation model's native rate). */
-export async function decodeSongFile(file: File, hasVideo: boolean): Promise<DecodedSong> {
+export async function decodeSongFile(file: File, hasVideo: boolean): Promise<AudioBuffer> {
   const readWhole = (): Promise<ArrayBuffer> => file.arrayBuffer();
   const readAudioTrack = (): Promise<ArrayBuffer> => extractAudioTrack(file);
   const attempts = hasVideo ? [readAudioTrack, readWhole] : [readWhole, readAudioTrack];
@@ -134,24 +126,17 @@ export async function decodeSongFile(file: File, hasVideo: boolean): Promise<Dec
   );
 }
 
-async function toStereo(buffer: AudioBuffer): Promise<DecodedSong> {
-  let stereo = buffer;
-  if (buffer.numberOfChannels > 2) {
-    // Let Web Audio apply its standard surround downmix so centre-channel vocals are kept.
-    const ctx = new OfflineAudioContext(2, buffer.length, buffer.sampleRate);
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ctx.destination);
-    source.start();
-    stereo = await ctx.startRendering();
+async function toStereo(buffer: AudioBuffer): Promise<AudioBuffer> {
+  if (buffer.numberOfChannels === 2) {
+    return buffer;
   }
-  const left = stereo.getChannelData(0);
-  return {
-    left,
-    right: stereo.numberOfChannels > 1 ? stereo.getChannelData(1) : left,
-    sampleRate: stereo.sampleRate,
-    durationSec: stereo.duration,
-  };
+  // Web Audio's standard mixing copies mono to both sides and keeps surround centre-channel vocals.
+  const ctx = new OfflineAudioContext(2, buffer.length, buffer.sampleRate);
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(ctx.destination);
+  source.start();
+  return ctx.startRendering();
 }
 
 /** Copy a file's main audio track into a standalone audio file, without re-encoding if possible. */
