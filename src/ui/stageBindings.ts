@@ -10,7 +10,7 @@ import { formatTime } from './formatters';
 import type { StageDomRefs } from './stageView';
 
 export interface StageControlActions {
-  readonly onSubmitYouTubeUrl: (url: string) => void;
+  readonly onChooseSongFile: (file: File) => void;
   readonly onTogglePlayPause: () => void;
   readonly onJumpToVocals: () => void;
   readonly onScrubStart: () => void;
@@ -43,17 +43,19 @@ export interface StageControlActions {
   readonly onMicPromptDismiss: () => void;
   readonly onLyricsPromptChoose: () => void;
   readonly onLyricsPromptKeep: () => void;
-  readonly onCaptureSave: () => void;
-  readonly onCaptureCancel: () => void;
+  readonly onImportFinishEarly: () => void;
+  readonly onImportCancel: () => void;
 }
 
-/** Attach all top-bar, settings popover, capture-HUD, and bottom cinema dock event handlers. */
+/** Attach all top-bar, settings popover, import-HUD, and bottom cinema dock event handlers. */
 export function bindStageControls(refs: StageDomRefs, actions: StageControlActions): void {
-  refs.youtubeForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const url = refs.youtubeInput.value.trim();
-    if (url) actions.onSubmitYouTubeUrl(url);
+  refs.songFileInput.addEventListener('change', () => {
+    const file = refs.songFileInput.files?.[0];
+    // Reset so choosing the same file again still fires `change`.
+    refs.songFileInput.value = '';
+    if (file) actions.onChooseSongFile(file);
   });
+  bindFileDrop(refs.dropOverlay, actions.onChooseSongFile);
 
   refs.playPauseBtn.addEventListener('click', () => actions.onTogglePlayPause());
   refs.jumpVocalsBtn.addEventListener('click', () => actions.onJumpToVocals());
@@ -119,7 +121,7 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
   });
 
   refs.openLyricsBtn.addEventListener('click', () => actions.onOpenLyricsModal());
-  refs.captureStep2Btn.addEventListener('click', () => actions.onOpenLyricsModal());
+  refs.importStep2Btn.addEventListener('click', () => actions.onOpenLyricsModal());
   refs.openCacheBtn.addEventListener('click', () => actions.onOpenCacheModal());
   refs.settingsBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -130,6 +132,32 @@ export function bindStageControls(refs: StageDomRefs, actions: StageControlActio
   refs.micPromptDismissBtn.addEventListener('click', () => actions.onMicPromptDismiss());
   refs.lyricsPromptChooseBtn.addEventListener('click', () => actions.onLyricsPromptChoose());
   refs.lyricsPromptKeepBtn.addEventListener('click', () => actions.onLyricsPromptKeep());
-  refs.captureSaveBtn.addEventListener('click', () => actions.onCaptureSave());
-  refs.captureCancelBtn.addEventListener('click', () => actions.onCaptureCancel());
+  refs.importSaveBtn.addEventListener('click', () => actions.onImportFinishEarly());
+  refs.importCancelBtn.addEventListener('click', () => actions.onImportCancel());
+}
+
+/** Accept a file dropped anywhere on the page (which would otherwise navigate away to it). */
+function bindFileDrop(overlay: HTMLElement, onFile: (file: File) => void): void {
+  const carriesFile = (e: DragEvent): boolean => e.dataTransfer?.types.includes('Files') ?? false;
+  const showOverlay = (visible: boolean): void => {
+    overlay.classList.toggle('hidden', !visible);
+    overlay.classList.toggle('flex', visible);
+  };
+
+  window.addEventListener('dragover', (e) => {
+    if (!carriesFile(e)) return;
+    e.preventDefault();
+    showOverlay(true);
+  });
+  window.addEventListener('dragleave', (e) => {
+    // `relatedTarget` is null only when the drag leaves the window itself.
+    if (e.relatedTarget === null) showOverlay(false);
+  });
+  window.addEventListener('drop', (e) => {
+    if (!carriesFile(e)) return;
+    e.preventDefault();
+    showOverlay(false);
+    const file = e.dataTransfer?.files[0];
+    if (file) onFile(file);
+  });
 }

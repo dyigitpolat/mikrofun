@@ -186,7 +186,7 @@ export class LyricsOverlayController {
   private lastSongTimeSec = 0;
   private cachedSongCount = 0;
   private hasActiveSong = false;
-  private captureLoadingMessage: string | null = null;
+  private importLoadingMessage: string | null = null;
 
   public constructor(
     container: HTMLElement,
@@ -222,10 +222,10 @@ export class LyricsOverlayController {
   }
 
   /** Show or clear an animated loading message in the stage while buffering/recording before lyrics arrive. */
-  public setCaptureLoadingState(message: string | null): void {
+  public setImportLoadingState(message: string | null): void {
     const normalized = message && message.trim() ? message.trim() : null;
-    if (this.captureLoadingMessage === normalized) return;
-    this.captureLoadingMessage = normalized;
+    if (this.importLoadingMessage === normalized) return;
+    this.importLoadingMessage = normalized;
     if (this.renderMode === 'empty') {
       this.renderEmpty();
     }
@@ -695,7 +695,7 @@ export class LyricsOverlayController {
     this.renderMode = 'empty';
     this.clearSyncedRefs();
 
-    if (this.captureLoadingMessage) {
+    if (this.importLoadingMessage) {
       this.container.innerHTML = `
         <div data-testid="lyrics-loading-state" class="w-full max-w-2xl text-left select-none py-4">
           <div class="inline-flex items-center gap-3 px-4 py-2 rounded-full stage-glass border-violet-400/35 text-sm font-semibold text-violet-100">
@@ -703,7 +703,7 @@ export class LyricsOverlayController {
               <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.5" stroke-opacity="0.25"></circle>
               <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"></path>
             </svg>
-            <span>${escapeHtml(this.captureLoadingMessage)}</span>
+            <span>${escapeHtml(this.importLoadingMessage)}</span>
           </div>
           <p class="mt-3 text-sm text-zinc-400 leading-relaxed max-w-xl">
             Synced lyrics will appear automatically as soon as they resolve — or click <span class="text-zinc-200 font-medium">2. Lyrics</span> above to paste your own.
@@ -748,10 +748,10 @@ export class LyricsOverlayController {
     this.container.innerHTML = `
       <div data-testid="welcome-stage" class="w-full max-w-2xl text-left select-none py-4">
         <h2 class="text-3xl sm:text-4xl font-black tracking-tight text-white/95 leading-[1.15]">
-          Paste any YouTube link above to start singing
+          Upload any song or music video to start singing
         </h2>
         <p class="mt-3 text-sm sm:text-base text-zinc-300/85 leading-relaxed max-w-xl">
-          Vocals are removed right in your browser with synced lyrics and a live melody guide.
+          Vocals are removed right in your browser with synced lyrics and a live melody guide. Your files never leave this device.
         </p>
         ${cacheHintHtml}
       </div>

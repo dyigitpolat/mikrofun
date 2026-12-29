@@ -1,23 +1,22 @@
 /**
  * Top-level MikroFun (`Editorial Hug`) Karaoke Stage application controller.
  *
- * Coordinates playback (`KaraokePlaybackEngine`), single-tab embedded YouTube video
- * (`YouTubeBackgroundPlayer`), full-width bottom Melody Ribbon (`PitchStageCanvas`),
- * Apple Music Sing scrolling lyrics (`LyricsOverlayController`), live scoring
- * (`KaraokeScoringEngine`), mic / simulated singing, OPFS cache, background model
- * preloading, top-right Settings popover (including Advanced Audio Separation),
- * and Single-Tab Embedded Capture (`RollingCaptureController`).
+ * Coordinates playback (`KaraokePlaybackEngine`), the video backdrop (`VideoBackdrop`),
+ * full-width bottom Melody Ribbon (`PitchStageCanvas`), Apple Music Sing scrolling lyrics
+ * (`LyricsOverlayController`), live scoring (`KaraokeScoringEngine`), mic / simulated singing,
+ * OPFS cache, background model preloading, top-right Settings popover (including Advanced
+ * Audio Separation), and song uploads (`SongImportController`).
  */
 
 import {
   KaraokePlaybackEngine,
+  LocalVideoBackdrop,
   SongOpfsCache,
   YouTubeBackgroundPlayer,
   downsampleStereoTo16kMono,
-  mapYouTubePlayerState,
-  parseYouTubeUrl,
   type PlaybackMonitorMode,
   type TrackAudioBuffers,
+  type VideoBackdrop,
 } from '../audio';
 import {
   LYRIC_DURATION_MISMATCH_THRESHOLD_SEC,
@@ -47,14 +46,14 @@ import type {
   NoteBar,
   SeparationModelId,
   SongMetadata,
-  YouTubePlaybackStatus,
+  VideoPlaybackStatus,
 } from '../types/karaoke';
 import {
-  RollingCaptureController,
-  createIdleCaptureSnapshot,
-  type CaptureFlowSnapshot,
-  type FinalizedSingleTabKaraoke,
-} from './captureFlow';
+  SongImportController,
+  createIdleImportSnapshot,
+  type ImportSnapshot,
+  type PreparedSong,
+} from './importFlow';
 import { formatTime } from './formatters';
 import { LyricsOverlayController } from './lyricsOverlay';
 import { MicSessionController } from './micControls';
@@ -70,7 +69,7 @@ import {
   setSignedSecText,
   setTogglePillState,
   showStageToast,
-  updateCaptureHud,
+  updateImportHud,
   updateLiveStatusPill,
   updatePitchCueBadge,
   updatePlayPauseButton,
@@ -85,27 +84,26 @@ import {
 } from './statusFormatter';
 import { TutorialTourController, isTutorialSeen } from './tutorialTour';
 
-const YT_SYNC_INTERVAL_MS = 250;
+const VIDEO_SYNC_INTERVAL_MS = 250;
 const YT_AMBIENT_FALLBACK_TIMEOUT_MS = 5000;
 const MELODY_CLARITY_STORAGE_KEY = 'mikrofun:melody-clarity-min';
 const AI_PRECISION_SYNC_STORAGE_KEY = 'mikrofun:aiPrecisionSync:v1';
 const LYRIC_OFFSET_STORAGE_PREFIX = 'mikrofun:lyricOffset:v1:';
 const LYRIC_OFFSET_LIMIT_MS = 15000;
 
-const TUTORIAL_PREVIEW_CAPTURE_SNAPSHOT: CaptureFlowSnapshot = {
+const EMPTY_STAGE_TITLE = 'Ready to Sing';
+const EMPTY_STAGE_HINT = 'Upload a song above or open Saved';
+const FILE_PICKER_HINT = 'Choose a song or music video, or drop it here…';
+
+const TUTORIAL_PREVIEW_IMPORT_SNAPSHOT: ImportSnapshot = {
   active: true,
-  status: 'buffering-initial',
-  stageStep: 4,
+  status: 'separating',
   modelReady: true,
   lyricsReady: true,
-  isRecording: true,
-  message: 'Recording & removing vocals locally…',
-  capturedSec: 124,
+  fileReady: true,
+  message: 'Removing vocals · 1:32 / 4:18',
   separatedSec: 92,
-  bufferAheadSec: 18,
-  targetInitialBufferSec: 15,
   totalDurationSec: 258,
-  pendingChunks: 2,
   modelId: 'mdx-voc-ft-webgpu',
   isPreviewDsp: false,
 };
@@ -114,7 +112,6 @@ const TUTORIAL_PREVIEW_CAPTURE_SNAPSHOT: CaptureFlowSnapshot = {
 export class KaraokeAppController {
   private readonly refs: StageDomRefs;
   private readonly playback = new KaraokePlaybackEngine();
-  private readonly ytPlayer: YouTubeBackgroundPlayer;
   private readonly cache = new SongOpfsCache();
   private readonly scoring = new KaraokeScoringEngine();
   private readonly simSinger = new SimulatedSinger();
@@ -122,7 +119,7 @@ export class KaraokeAppController {
   private readonly lyricsOverlay: LyricsOverlayController;
   private readonly micSession: MicSessionController;
   private readonly modals: StageModalsController;
-  private readonly captureFlow: RollingCaptureController;
+  private readonly songImport: SongImportController;
   private readonly tutorialTour: TutorialTourController;
 
   private octaveInvariant = true;
@@ -162,7 +159,7 @@ export class KaraokeAppController {
   private activeLyricConfidence: LyricMatchConfidence = 'none';
   private activeLyricDurationSec: number | undefined = undefined;
   private activeLyricDurationMismatchReason: string | null = null;
-  private knownVideoDurationSec = 0;
+  private knownSongDurationSec = 0;
   private lyricsConfirmedByUser = false;
   private activeThumbnailUrl: string | undefined = undefined;
   private activeTrackIsFastMode = false;
@@ -178,16 +175,16 @@ export class KaraokeAppController {
   private activeVocalMono16k: { readonly samples: Float32Array; readonly sampleRate: number } | null = null;
   private pendingPlainLyrics: string | null = null;
   private autoResumeMicOnPlay = false;
-  private ytMountSeq = 0;
-  private ytFallbackTimerId: number | null = null;
+  private backdrop: VideoBackdrop | null = null;
+  private backdropSeq = 0;
   private rafId = 0;
-  private lastYtSyncMs = 0;
+  private lastVideoSyncMs = 0;
 
   // Live Status Pill & Pitch Cue state
-  private captureSnapshot: CaptureFlowSnapshot = createIdleCaptureSnapshot();
-  private tutorialPreviewingCaptureHud = false;
+  private importSnapshot: ImportSnapshot = createIdleImportSnapshot();
+  private tutorialPreviewingImportHud = false;
   private backgroundModelStatus: BackgroundModelStatus | null = null;
-  private ytStatus: YouTubePlaybackStatus = 'idle';
+  private videoStatus: VideoPlaybackStatus = 'idle';
   private isLoadingTrack = false;
   private hasStartedPlayback = false;
   private hasLoadedTrack = false;
@@ -213,50 +210,49 @@ export class KaraokeAppController {
       (sample) => this.handleSingerSample(sample),
     );
 
-    this.ytPlayer = new YouTubeBackgroundPlayer({
-      onStateChange: (stateCode) => {
-        this.handleYouTubeStatusChange(mapYouTubePlayerState(stateCode));
-      },
-      onStatusChange: (status) => {
-        this.handleYouTubeStatusChange(status);
-      },
-      onError: () => {
-        this.refs.ytBackdropLayer.style.opacity = '0';
-        this.handleYouTubeStatusChange('ambient-fallback');
-      },
-    });
-
     this.modals = new StageModalsController(root, {
       getDurationSec: () => this.activeDurationSec || this.playback.getDuration(),
       onApplyLyrics: (track) => this.applyManualLyrics(track),
       onSelectCandidate: (candidate) => this.applySelectedCandidate(candidate),
-      onPlayCachedSong: (key) => void this.captureFlow.loadFromCache(key),
+      onSearchLyrics: (title, artist) => this.searchLyrics(title, artist),
+      onPlayCachedSong: (key) => {
+        this.refs.songFileNameEl.textContent = FILE_PICKER_HINT;
+        void this.songImport.loadFromCache(key);
+      },
       onDeleteCachedSong: async (key) => {
         await this.cache.deleteSong(key);
         await this.refreshCacheUi(true);
       },
     });
 
-    this.captureFlow = new RollingCaptureController(this.playback, this.cache, {
+    this.songImport = new SongImportController(this.cache, {
       onSnapshot: (snap) => {
-        this.captureSnapshot = snap;
-        if (snap.active && this.tutorialPreviewingCaptureHud) {
-          this.tutorialPreviewingCaptureHud = false;
-          this.refs.captureHud.classList.remove('pointer-events-none');
+        this.importSnapshot = snap;
+        if (snap.active && this.tutorialPreviewingImportHud) {
+          this.tutorialPreviewingImportHud = false;
+          this.refs.importHud.classList.remove('pointer-events-none');
         }
-        if (!this.tutorialPreviewingCaptureHud) {
-          updateCaptureHud(this.refs, snap);
+        if (!this.tutorialPreviewingImportHud) {
+          updateImportHud(this.refs, snap);
         }
-        this.lyricsOverlay.setCaptureLoadingState(describeStageLoadingMessage(snap));
+        this.lyricsOverlay.setImportLoadingState(describeStageLoadingMessage(snap));
         this.refreshLiveStatusPill();
       },
       onBackgroundModelStatus: (status) => {
         this.backgroundModelStatus = status;
         this.refreshLiveStatusPill();
       },
-      onMetadataAndLyrics: (meta, lyrics, note, confidence, candidates) =>
-        this.applyMetadataAndLyrics(meta, lyrics, note, confidence, candidates),
-      onCachedSongLoaded: (meta, buffers, lyrics, bars, modelId) => {
+      onFileRead: (metadata, video) => {
+        this.activeSongMetadata = metadata;
+        this.knownSongDurationSec = metadata.durationSec;
+        this.showTrackDetails(metadata);
+        this.lyricsOverlay.setHasActiveSong(true);
+        if (video) this.mountLocalVideo(video);
+        else this.unmountBackdrop();
+      },
+      onMetadataAndLyrics: (meta, lyrics, confidence, candidates) =>
+        this.applyMetadataAndLyrics(meta, lyrics, confidence, candidates),
+      onCachedSongLoaded: (meta, buffers, lyrics, bars, modelId, video) => {
         this.cancelAiPrecisionSync(false);
         this.pendingPlainLyrics = null;
         const hasSavedLyrics = Boolean(
@@ -266,7 +262,7 @@ export class KaraokeAppController {
         this.activeLyricConfidence = hasSavedLyrics ? 'high' : 'none';
         this.activeLyricDurationSec = undefined;
         this.activeLyricDurationMismatchReason = null;
-        this.knownVideoDurationSec = meta.durationSec > 0 ? meta.durationSec : 0;
+        this.knownSongDurationSec = songLengthSec(meta);
         this.lyricsConfirmedByUser = hasSavedLyrics;
         setLyricsConfirmPromptVisible(this.refs, false);
         this.mountLoadedBuffers(
@@ -277,37 +273,30 @@ export class KaraokeAppController {
           modelId === 'roformer-webgpu' ? 'Saved · Advanced' : 'Saved',
           modelId,
         );
+        this.mountSavedBackdrop(meta, video);
       },
-      onStartEmbeddedYouTubeForCapture: async (videoId, startSec) => {
-        this.wasPlayingLastFrame = false;
-        await this.playback.pause();
-        updatePlayPauseButton(this.refs, this.hasLoadedTrack ? 'ready' : 'idle');
-        await this.mountYouTubeBackdrop(videoId, startSec ?? 0, true, false);
-        this.ytPlayer.unmute();
-        this.ytPlayer.play();
-      },
-      getEmbeddedYouTubeDurationSec: () => this.ytPlayer.getDurationSec(),
-      onFinalizeSingleTabKaraoke: (result) => void this.startFinalizedSingleTabKaraoke(result),
+      onSongPrepared: (song) => this.startPreparedSong(song),
+      onSavedSongsChanged: () => void this.refreshCacheUi(false),
       onNoteBarsUpdated: (bars) => this.setNoteBars(bars, false),
       onToast: (msg, tone) => showStageToast(this.refs.toastContainer, msg, tone),
     });
 
     this.tutorialTour = new TutorialTourController(root, {
       onStepChange: (step) => {
-        if (step?.id === 'take-your-time' && !this.captureSnapshot.active) {
-          this.tutorialPreviewingCaptureHud = true;
-          this.refs.captureHud.classList.add('pointer-events-none');
-          updateCaptureHud(this.refs, TUTORIAL_PREVIEW_CAPTURE_SNAPSHOT);
+        if (step?.id === 'take-your-time' && !this.importSnapshot.active) {
+          this.tutorialPreviewingImportHud = true;
+          this.refs.importHud.classList.add('pointer-events-none');
+          updateImportHud(this.refs, TUTORIAL_PREVIEW_IMPORT_SNAPSHOT);
           return;
         }
-        if (this.tutorialPreviewingCaptureHud) {
-          this.tutorialPreviewingCaptureHud = false;
-          this.refs.captureHud.classList.remove('pointer-events-none');
-          updateCaptureHud(this.refs, this.captureSnapshot);
+        if (this.tutorialPreviewingImportHud) {
+          this.tutorialPreviewingImportHud = false;
+          this.refs.importHud.classList.remove('pointer-events-none');
+          updateImportHud(this.refs, this.importSnapshot);
         }
       },
       onFinish: () => {
-        this.refs.youtubeInput.focus();
+        this.refs.songFileInput.focus();
       },
     });
 
@@ -323,13 +312,12 @@ export class KaraokeAppController {
     cancelAnimationFrame(this.rafId);
     document.removeEventListener('click', this.handleDocumentClick);
     document.removeEventListener('keydown', this.handleDocumentKeyDown);
-    this.clearYtFallbackTimer();
     this.cancelAiPrecisionSync(false);
     this.tutorialTour.destroy();
     this.micSession.stop();
-    this.ytPlayer.destroy();
+    this.unmountBackdrop();
     this.pitchCanvas.destroy();
-    await this.captureFlow.dispose();
+    await this.songImport.dispose();
     await this.playback.destroy();
   }
 
@@ -337,8 +325,8 @@ export class KaraokeAppController {
     this.refs.advancedModelUrlInput.value = this.modals.getOnnxModelUrl();
     this.refs.melodyClaritySlider.value = this.melodyClarityMin.toFixed(2);
     this.refs.melodyClarityValueEl.textContent = this.melodyClarityMin.toFixed(2);
-    this.captureFlow.setMelodyClarityMin(this.melodyClarityMin);
-    this.captureFlow.setAiPrecisionSyncEnabled(this.aiPrecisionSyncEnabled);
+    this.songImport.setMelodyClarityMin(this.melodyClarityMin);
+    this.songImport.setAiPrecisionSyncEnabled(this.aiPrecisionSyncEnabled);
     this.syncAiPrecisionSettingsUi();
     void isCtcModelCached()
       .then((cached) => {
@@ -350,13 +338,13 @@ export class KaraokeAppController {
       requestAnimationFrame(() => this.tutorialTour.start(0));
     }
     // Non-blocking background MDX AI model warmup (cached once in browser Cache API)
-    void this.captureFlow.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
+    void this.songImport.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
     await this.refreshCacheUi(false);
   }
 
-  /** Return the active 16 kHz mono separated vocal stem (from loaded OPFS/capture buffers or live capture). */
+  /** Return the loaded song's 16 kHz mono vocal stem, or `null` until a song has been prepared. */
   public getActiveVocalMono16k(): { readonly samples: Float32Array; readonly sampleRate: number } | null {
-    return this.activeVocalMono16k ?? this.captureFlow.getCapturedVocalMono16k();
+    return this.activeVocalMono16k;
   }
 
   private resolveActiveModelUrl(): string | undefined {
@@ -367,41 +355,28 @@ export class KaraokeAppController {
     return advancedUrl || this.modals.getOnnxModelUrl() || undefined;
   }
 
-  private async startFinalizedSingleTabKaraoke(result: FinalizedSingleTabKaraoke): Promise<void> {
-    const sourceBadge = result.modelId === 'roformer-webgpu' ? 'Saved · Advanced' : 'Saved';
-
-    if (result.autoSyncedPlainLyrics) {
+  private startPreparedSong(song: PreparedSong): void {
+    if (song.autoSyncedPlainLyrics) {
       this.pendingPlainLyrics = null;
     }
 
     // Mount stitched stems + synced lyrics paused cleanly at 0:00 (never auto-play!)
     this.mountLoadedBuffers(
-      result.metadata,
-      result.buffers,
-      result.lyrics,
-      result.bars,
-      sourceBadge,
-      result.modelId,
-      true,
-      false,
+      song.metadata,
+      song.buffers,
+      song.lyrics,
+      song.bars,
+      song.modelId === 'roformer-webgpu' ? 'Saved · Advanced' : 'Saved',
+      song.modelId,
     );
-
-    // Mute, pause, and rewind the embedded YouTube backdrop cleanly to 0:00 ready for Play
-    this.ytPlayer.mute();
-    this.ytPlayer.pause();
-    this.ytPlayer.seekTo(0);
-    this.hasStartedPlayback = false;
-    this.hasLoadedTrack = true;
-    this.wasPlayingLastFrame = false;
-    updatePlayPauseButton(this.refs, 'ready');
+    this.backdrop?.syncToMasterClock(0);
     this.lyricsOverlay.update(0);
-    this.refreshLiveStatusPill();
 
-    if (result.savedEntry) {
+    if (song.savedEntry) {
       void this.refreshCacheUi(false);
     }
 
-    if (result.autoSyncedPlainLyrics) {
+    if (song.autoSyncedPlainLyrics) {
       showStageToast(
         this.refs.toastContainer,
         'Auto-synced pasted lyrics to the vocals. Song ready — press Play whenever you\'re ready to sing!',
@@ -423,9 +398,7 @@ export class KaraokeAppController {
     lyrics: LyricsTrack | null,
     bars: readonly NoteBar[],
     sourceLabel: string,
-    modelId: SeparationModelId = 'mdx-voc-ft-webgpu',
-    resetLyrics = true,
-    remountYouTube = true,
+    modelId: SeparationModelId,
   ): void {
     const duration = this.playback.loadFromBuffers(buffers);
     this.activeDurationSec = duration;
@@ -451,12 +424,10 @@ export class KaraokeAppController {
       sampleRate: 16000,
     };
 
-    this.refs.trackTitleEl.textContent = metadata.title;
-    this.refs.trackArtistEl.textContent = metadata.artist;
+    this.showTrackDetails(metadata);
     this.refs.trackSourceBadge.textContent = sourceLabel;
     this.refs.trackSourceBadge.classList.remove('hidden');
     this.activeTrackIsFastMode = modelId === 'dsp-midside';
-    this.setAmbientThumbnail(metadata.thumbnailUrl);
 
     // Gently prompt user to enable mic once a song is ready (never fire surprise getUserMedia!)
     setMicReadyPromptVisible(this.refs, !this.micSession.isActive() && !this.simSinger.isEnabled());
@@ -472,7 +443,7 @@ export class KaraokeAppController {
       );
       lyricsUpdated = true;
       this.pendingPlainLyrics = null;
-      this.captureFlow.setPendingPlainLyrics(null);
+      this.songImport.setPendingPlainLyrics(null);
       showStageToast(
         this.refs.toastContainer,
         'Auto-synced pasted lyrics to the vocals. Fine-tune anytime in Settings → Lyric Timing.',
@@ -488,17 +459,13 @@ export class KaraokeAppController {
       }
     }
 
-    if (resetLyrics) {
-      if (effectiveLyrics) {
-        this.applyLyricsTrack(effectiveLyrics, trackShouldAutoRomanize(effectiveLyrics, metadata.language));
-      } else {
-        this.romajiEnrichmentSeq += 1;
-        this.activeLyricsTrack = null;
-        this.lyricsOverlay.setTrack(null, 0);
-        this.updateLyricsPresenceUi(false);
-      }
+    if (effectiveLyrics) {
+      this.applyLyricsTrack(effectiveLyrics, trackShouldAutoRomanize(effectiveLyrics, metadata.language));
     } else {
-      this.updateLyricsPresenceUi(this.hasLoadedLyrics);
+      this.romajiEnrichmentSeq += 1;
+      this.activeLyricsTrack = null;
+      this.lyricsOverlay.setTrack(null, 0);
+      this.updateLyricsPresenceUi(false);
     }
 
     let rawBars = bars;
@@ -525,41 +492,37 @@ export class KaraokeAppController {
     }
 
     if (duration > 0) {
-      this.evaluateActiveLyricsForVideoDuration(duration);
-    }
-
-    if (remountYouTube) {
-      if (metadata.youtubeVideoId) {
-        void this.mountYouTubeBackdrop(metadata.youtubeVideoId, 0, false, true);
-      } else {
-        this.clearYtFallbackTimer();
-        this.ytPlayer.destroy();
-        this.refs.ytBackdropLayer.style.opacity = '0';
-        this.handleYouTubeStatusChange('ambient-fallback');
-      }
+      this.evaluateActiveLyricsForSongDuration(songLengthSec(this.activeSongMetadata));
     }
     this.refreshLiveStatusPill();
   }
 
+  private showTrackDetails(metadata: SongMetadata): void {
+    this.refs.trackTitleEl.textContent = metadata.title;
+    this.refs.trackArtistEl.textContent = metadata.artist;
+    this.setAmbientThumbnail(metadata.thumbnailUrl);
+  }
+
   private openLyricsPickerModal(): void {
     this.setSettingsOpen(false);
+    const meta = this.activeSongMetadata;
     this.modals.openLyricsModal(
       this.activeLyricsPlain,
       this.activeLyricCandidates,
       this.activeLyricsTrack?.lrclibId,
+      meta,
     );
 
-    const meta = this.activeSongMetadata;
     if (this.activeLyricCandidates.length === 0 && meta) {
       const targetSongId = meta.id;
-      const knownDur = this.activeDurationSec > 0 ? this.activeDurationSec : undefined;
+      const knownDur = songLengthSec(meta);
       void lookupLyrics({
         title: meta.title,
         artist: meta.artist,
         ...(meta.rawTitle ? { youtubeTitle: meta.rawTitle } : {}),
         ...(meta.channelName ? { youtubeChannel: meta.channelName } : {}),
         ...(meta.youtubeVideoId ? { youtubeVideoId: meta.youtubeVideoId } : {}),
-        ...(knownDur ? { durationSec: knownDur } : {}),
+        ...(knownDur > 0 ? { durationSec: knownDur } : {}),
       })
         .then((res) => {
           if (this.activeSongMetadata?.id !== targetSongId || res.candidates.length === 0) {
@@ -567,8 +530,7 @@ export class KaraokeAppController {
           }
           this.activeLyricCandidates = res.candidates;
           if (this.modals.isLyricsModalOpen()) {
-            this.modals.openLyricsModal(
-              this.activeLyricsPlain,
+            this.modals.showLyricsCandidates(
               this.activeLyricCandidates,
               this.activeLyricsTrack?.lrclibId,
             );
@@ -580,10 +542,23 @@ export class KaraokeAppController {
     }
   }
 
+  /** Search lyrics by a title/artist the user typed (file names and tags are often unhelpful). */
+  private async searchLyrics(title: string, artist: string): Promise<readonly LyricMatchCandidate[]> {
+    const songId = this.activeSongMetadata?.id;
+    const { candidates } = await lookupLyrics({
+      title,
+      artist,
+      ...(this.knownSongDurationSec > 0 ? { durationSec: this.knownSongDurationSec } : {}),
+    });
+    if (candidates.length > 0 && this.activeSongMetadata?.id === songId) {
+      this.activeLyricCandidates = candidates;
+    }
+    return candidates;
+  }
+
   private applyMetadataAndLyrics(
     metadata: SongMetadata,
     lyrics: LyricsTrack,
-    note?: string,
     confidence: LyricMatchConfidence = 'high',
     candidates: readonly LyricMatchCandidate[] = [],
   ): void {
@@ -593,28 +568,13 @@ export class KaraokeAppController {
     this.activeLyricDurationSec = resolveCandidateDurationForTrack(lyrics, candidates);
     this.activeLyricDurationMismatchReason = null;
     this.lyricsOverlay.setHasActiveSong(true);
-    this.refs.trackTitleEl.textContent = metadata.title;
-    this.refs.trackArtistEl.textContent = metadata.artist;
-    const trimmedNote = note?.trim() ?? '';
-    this.refs.trackMetaNote.textContent = trimmedNote;
-    this.refs.trackMetaNote.classList.toggle('hidden', trimmedNote.length === 0);
     this.refs.jumpVocalsBtn.classList.add('hidden');
     this.refs.vocalEntryMarker.classList.add('hidden');
-    this.setAmbientThumbnail(metadata.thumbnailUrl);
+    this.showTrackDetails(metadata);
     if (!this.pendingPlainLyrics) {
       this.applyLyricsTrack(lyrics, trackShouldAutoRomanize(lyrics, metadata.language));
     }
-    const knownDur =
-      this.knownVideoDurationSec > 0
-        ? this.knownVideoDurationSec
-        : this.activeDurationSec > 0
-          ? this.activeDurationSec
-          : this.ytPlayer.getDurationSec();
-    if (knownDur > 0) {
-      this.evaluateActiveLyricsForVideoDuration(knownDur);
-    } else {
-      this.syncAmbiguousLyricsPrompt();
-    }
+    this.evaluateActiveLyricsForSongDuration(songLengthSec(metadata));
   }
 
   private applyLyricsTrack(track: LyricsTrack, autoRomanize: boolean): void {
@@ -656,12 +616,12 @@ export class KaraokeAppController {
         chosenTrack = { ...autoSynced, lrclibId: candidate.id };
       } else {
         this.pendingPlainLyrics = chosenTrack.plainLyrics.trim();
-        this.captureFlow.setPendingPlainLyrics(this.pendingPlainLyrics);
+        this.songImport.setPendingPlainLyrics(this.pendingPlainLyrics);
       }
     } else {
       this.pendingPlainLyrics = null;
-      this.captureFlow.setPendingPlainLyrics(null);
-      this.captureFlow.setManualLyricsOverride(chosenTrack);
+      this.songImport.setPendingPlainLyrics(null);
+      this.songImport.setManualLyricsOverride(chosenTrack);
     }
 
     const shouldRomanize = trackShouldAutoRomanize(chosenTrack, this.activeSongMetadata?.language);
@@ -709,8 +669,8 @@ export class KaraokeAppController {
           durationSec,
         );
         this.pendingPlainLyrics = null;
-        this.captureFlow.setPendingPlainLyrics(null);
-        this.captureFlow.setManualLyricsOverride(autoSynced);
+        this.songImport.setPendingPlainLyrics(null);
+        this.songImport.setManualLyricsOverride(autoSynced);
         this.activeLyricsTrack = autoSynced;
         this.activeLyricsPlain = autoSynced.plainLyrics;
         this.lyricsOverlay.setTrack(autoSynced, 0);
@@ -731,9 +691,9 @@ export class KaraokeAppController {
         return;
       }
 
-      // No separated vocal stem yet (user pasted plain lyrics before recording)
+      // No separated vocal stem yet (user pasted plain lyrics while the song is still being prepared)
       this.pendingPlainLyrics = track.plainLyrics.trim();
-      this.captureFlow.setPendingPlainLyrics(this.pendingPlainLyrics);
+      this.songImport.setPendingPlainLyrics(this.pendingPlainLyrics);
       this.activeLyricsTrack = track;
       this.activeLyricsPlain = track.plainLyrics;
       this.lyricsOverlay.setTrack(track, 0);
@@ -741,15 +701,15 @@ export class KaraokeAppController {
       this.maybeEnrichJapaneseRomaji(track);
       showStageToast(
         this.refs.toastContainer,
-        'Plain lyrics saved — will auto-sync to vocals as soon as capture finishes.',
+        'Plain lyrics saved — will auto-sync to the vocals as soon as your song is ready.',
         'info',
       );
       return;
     }
 
     this.pendingPlainLyrics = null;
-    this.captureFlow.setPendingPlainLyrics(null);
-    this.captureFlow.setManualLyricsOverride(track);
+    this.songImport.setPendingPlainLyrics(null);
+    this.songImport.setManualLyricsOverride(track);
     this.activeLyricsTrack = track;
     this.activeLyricsPlain = track.plainLyrics;
     this.lyricsOverlay.setTrack(track, 0);
@@ -765,25 +725,25 @@ export class KaraokeAppController {
     );
   }
 
-  /** Re-rank candidates & flag > 5 s duration mismatches once real video duration is known. */
-  private evaluateActiveLyricsForVideoDuration(videoDurationSec: number): void {
-    if (!Number.isFinite(videoDurationSec) || videoDurationSec <= 0) return;
-    this.knownVideoDurationSec = videoDurationSec;
+  /** Re-rank candidates & flag > 5 s duration mismatches against the song's real duration. */
+  private evaluateActiveLyricsForSongDuration(songDurationSec: number): void {
+    if (!Number.isFinite(songDurationSec) || songDurationSec <= 0) return;
+    this.knownSongDurationSec = songDurationSec;
 
     if (!this.activeLyricsTrack) return;
 
     if (!this.lyricsConfirmedByUser && this.activeLyricCandidates.length > 1) {
-      const reranked = rerankCandidatesForVideoDuration(this.activeLyricCandidates, videoDurationSec);
+      const reranked = rerankCandidatesForVideoDuration(this.activeLyricCandidates, songDurationSec);
       this.activeLyricCandidates = reranked;
       const best = reranked[0];
       if (best && best.id !== this.activeLyricsTrack.lrclibId) {
         const currentDelta =
           this.activeLyricDurationSec !== undefined && this.activeLyricDurationSec > 0
-            ? Math.abs(videoDurationSec - this.activeLyricDurationSec)
+            ? Math.abs(songDurationSec - this.activeLyricDurationSec)
             : Infinity;
         const bestDelta =
           best.durationSec !== undefined && best.durationSec > 0
-            ? Math.abs(videoDurationSec - best.durationSec)
+            ? Math.abs(songDurationSec - best.durationSec)
             : Infinity;
         if (currentDelta - bestDelta >= LYRIC_DURATION_MISMATCH_THRESHOLD_SEC) {
           this.activeLyricsTrack = best.track;
@@ -798,8 +758,8 @@ export class KaraokeAppController {
           this.lyricsOverlay.update(this.playback.getCurrentTime());
           this.updateLyricsPresenceUi(best.track.lines.length > 0 || best.track.plainLyrics.trim().length > 0);
           this.applyEffectiveNoteBars(false);
-          if (this.captureSnapshot.active) {
-            this.captureFlow.setManualLyricsOverride(best.track);
+          if (this.importSnapshot.active) {
+            this.songImport.setManualLyricsOverride(best.track);
           }
           this.maybeEnrichJapaneseRomaji(best.track);
         }
@@ -809,7 +769,7 @@ export class KaraokeAppController {
     const check = checkLyricsDurationMatch(
       this.activeLyricsTrack,
       this.activeLyricDurationSec,
-      videoDurationSec,
+      songDurationSec,
       LYRIC_DURATION_MISMATCH_THRESHOLD_SEC,
     );
     if (check.isMismatch && !this.lyricsConfirmedByUser) {
@@ -831,8 +791,8 @@ export class KaraokeAppController {
         if (seq !== this.romajiEnrichmentSeq) return;
         this.activeLyricsTrack = enriched;
         this.activeLyricsPlain = enriched.plainLyrics;
-        if (this.captureSnapshot.active) {
-          this.captureFlow.setManualLyricsOverride(enriched);
+        if (this.importSnapshot.active) {
+          this.songImport.setManualLyricsOverride(enriched);
         }
         this.lyricsOverlay.setTrack(enriched, this.lyricUserOffsetMs);
         this.lyricsOverlay.update(this.playback.getCurrentTime());
@@ -890,7 +850,7 @@ export class KaraokeAppController {
     this.aiSyncAbort = abort;
     this.aiSyncStatusText = 'Syncing lyrics…';
     this.syncAiPrecisionSettingsUi();
-    updateCaptureHud(
+    updateImportHud(
       this.refs,
       buildStep5AiSyncSnapshot('Preparing lyric sync…', 8, true, this.activeDurationSec),
     );
@@ -910,7 +870,7 @@ export class KaraokeAppController {
           if (seq !== this.aiSyncSeq || abort.signal.aborted) return;
           const ui = formatAiSyncProgress(p);
           this.aiSyncStatusText = ui.pillLabel;
-          updateCaptureHud(
+          updateImportHud(
             this.refs,
             buildStep5AiSyncSnapshot(ui.message, ui.percent, ui.indeterminate, durationSec),
           );
@@ -924,7 +884,7 @@ export class KaraokeAppController {
       this.aiSyncAbort = null;
       this.aiSyncStatusText = null;
       this.aiSyncModelCached = true;
-      updateCaptureHud(this.refs, this.captureSnapshot);
+      updateImportHud(this.refs, this.importSnapshot);
 
       this.lyricsConfirmedByUser = true;
       this.activeLyricConfidence = 'high';
@@ -942,8 +902,8 @@ export class KaraokeAppController {
       }
 
       this.pendingPlainLyrics = null;
-      this.captureFlow.setPendingPlainLyrics(null);
-      this.captureFlow.setManualLyricsOverride(aligned);
+      this.songImport.setPendingPlainLyrics(null);
+      this.songImport.setManualLyricsOverride(aligned);
       this.activeLyricsTrack = aligned;
       this.activeLyricsPlain = aligned.plainLyrics;
       this.lyricsOverlay.setTrack(aligned, 0);
@@ -965,7 +925,7 @@ export class KaraokeAppController {
       this.aiSyncAbort = null;
       this.aiSyncStatusText = null;
       this.syncAiPrecisionSettingsUi();
-      updateCaptureHud(this.refs, this.captureSnapshot);
+      updateImportHud(this.refs, this.importSnapshot);
       this.refreshLiveStatusPill();
       if (!isAbort) {
         const msg =
@@ -986,8 +946,8 @@ export class KaraokeAppController {
     }
     this.aiSyncStatusText = null;
     this.syncAiPrecisionSettingsUi();
-    if (!this.tutorialPreviewingCaptureHud) {
-      updateCaptureHud(this.refs, this.captureSnapshot);
+    if (!this.tutorialPreviewingImportHud) {
+      updateImportHud(this.refs, this.importSnapshot);
     }
     if (hadActive) {
       this.refreshLiveStatusPill();
@@ -1127,74 +1087,86 @@ export class KaraokeAppController {
     this.pitchCanvas.setNoteBars(effective, resetVisuals);
   }
 
-  private async mountYouTubeBackdrop(
-    videoId: string,
-    startSec: number,
-    autoPlay: boolean,
-    muted = true,
-  ): Promise<void> {
-    const myMount = ++this.ytMountSeq;
-    this.clearYtFallbackTimer();
-    this.refs.ytBackdropLayer.style.opacity = '0';
-    this.ytPlayer.destroy();
-    this.refs.ytPlayerMount.innerHTML = '';
+  private mountLocalVideo(video: Blob): void {
+    this.unmountBackdrop();
+    this.backdrop = new LocalVideoBackdrop(this.refs.videoBackdropMount, video, (status) =>
+      this.setVideoStatus(status),
+    );
+  }
+
+  /** Restore a saved song's picture: its uploaded video, or YouTube for older saved links. */
+  private mountSavedBackdrop(metadata: SongMetadata, video: Blob | null): void {
+    if (video) {
+      this.mountLocalVideo(video);
+    } else if (metadata.youtubeVideoId) {
+      void this.mountYouTubeBackdrop(metadata.youtubeVideoId);
+    } else {
+      this.unmountBackdrop();
+    }
+  }
+
+  /** Remove any backdrop and fall back to the ambient stage. */
+  private unmountBackdrop(): void {
+    this.backdropSeq += 1;
+    this.backdrop?.destroy();
+    this.backdrop = null;
+    this.refs.videoBackdropMount.replaceChildren();
+    this.refs.videoBackdropLayer.style.opacity = '0';
+    this.setVideoStatus('ambient-fallback');
+  }
+
+  private async mountYouTubeBackdrop(videoId: string): Promise<void> {
+    this.unmountBackdrop();
+    const mySeq = this.backdropSeq;
     const inner = document.createElement('div');
     inner.className = 'w-full h-full';
-    this.refs.ytPlayerMount.appendChild(inner);
+    this.refs.videoBackdropMount.appendChild(inner);
 
-    this.handleYouTubeStatusChange('loading');
+    const player = new YouTubeBackgroundPlayer({
+      onStatusChange: (status) => {
+        if (this.backdropSeq === mySeq) this.setVideoStatus(status);
+      },
+    });
+    this.backdrop = player;
 
     // Guard against blocked/offline YouTube IFrame script hanging indefinitely
-    this.ytFallbackTimerId = window.setTimeout(() => {
-      if (this.ytMountSeq === myMount && this.ytStatus === 'loading') {
-        this.refs.ytBackdropLayer.style.opacity = '0';
-        this.handleYouTubeStatusChange('ambient-fallback');
+    window.setTimeout(() => {
+      if (this.backdropSeq === mySeq && this.videoStatus === 'loading') {
+        this.setVideoStatus('ambient-fallback');
       }
     }, YT_AMBIENT_FALLBACK_TIMEOUT_MS);
 
     try {
-      await this.ytPlayer.mount(inner, videoId, startSec, { autoplay: autoPlay, muted });
-      if (this.ytMountSeq !== myMount) return;
-      this.clearYtFallbackTimer();
-      if (autoPlay || this.playback.getIsPlaying()) this.ytPlayer.play();
+      await player.mount(inner, videoId);
+      if (this.backdropSeq === mySeq && this.playback.getIsPlaying()) player.play();
     } catch {
-      if (this.ytMountSeq !== myMount) return;
-      this.clearYtFallbackTimer();
-      this.refs.ytBackdropLayer.style.opacity = '0';
-      this.handleYouTubeStatusChange('ambient-fallback');
+      if (this.backdropSeq === mySeq) this.setVideoStatus('ambient-fallback');
     }
   }
 
-  private clearYtFallbackTimer(): void {
-    if (this.ytFallbackTimerId !== null) {
-      window.clearTimeout(this.ytFallbackTimerId);
-      this.ytFallbackTimerId = null;
-    }
-  }
-
-  private handleYouTubeStatusChange(status: YouTubePlaybackStatus): void {
-    if (status !== 'loading') {
-      this.clearYtFallbackTimer();
-    }
-    this.ytStatus = status === 'error' ? 'ambient-fallback' : status;
-    this.captureFlow.handleEmbeddedYouTubeStatus(this.ytStatus);
+  private setVideoStatus(status: VideoPlaybackStatus): void {
+    this.videoStatus = status === 'error' ? 'ambient-fallback' : status;
     this.refreshLiveStatusPill();
+  }
+
+  private isBackdropUnavailable(): boolean {
+    return this.backdrop?.isUnavailable() ?? true;
   }
 
   private refreshLiveStatusPill(): void {
     const isPlaying = this.playback.getIsPlaying();
-    const effectiveYtStatus: YouTubePlaybackStatus =
-      isPlaying && this.ytStatus === 'playing' && this.ytPlayer.isAdOrUnsynced()
+    const videoStatus: VideoPlaybackStatus =
+      isPlaying && this.videoStatus === 'playing' && this.isBackdropUnavailable()
         ? 'ambient-fallback'
-        : this.ytStatus;
+        : this.videoStatus;
 
     const pillState = deriveLiveStatusPill({
-      capture: this.captureSnapshot,
+      songImport: this.importSnapshot,
       isPlaying,
       isLoadingTrack: this.isLoadingTrack,
       hasStartedPlayback: this.hasStartedPlayback,
       hasLoadedTrack: this.hasLoadedTrack,
-      ytStatus: effectiveYtStatus,
+      videoStatus,
       backgroundModel: this.backgroundModelStatus,
       aiSyncLabel: this.aiSyncStatusText,
     });
@@ -1228,22 +1200,21 @@ export class KaraokeAppController {
   }
 
   private applyVideoBackgroundVisibility(): void {
-    this.refs.ytBackdropLayer.classList.toggle('hidden', !this.videoBackgroundVisible);
+    this.refs.videoBackdropLayer.classList.toggle('hidden', !this.videoBackgroundVisible);
     this.refs.ambientThumbnail.classList.toggle('hidden', !this.videoBackgroundVisible);
     if (!this.videoBackgroundVisible) {
-      this.refs.ytBackdropLayer.style.opacity = '0';
+      this.refs.videoBackdropLayer.style.opacity = '0';
       this.refs.ambientThumbnail.style.opacity = '0';
       return;
     }
-    this.refs.ytBackdropLayer.style.opacity = this.ytPlayer.isAdOrUnsynced() ? '0' : '1';
+    this.refs.videoBackdropLayer.style.opacity = this.isBackdropUnavailable() ? '0' : '1';
     this.setAmbientThumbnail(this.activeThumbnailUrl);
   }
 
   private async startPlayback(): Promise<void> {
     this.hasStartedPlayback = true;
     await this.playback.play();
-    this.ytPlayer.mute();
-    this.ytPlayer.play();
+    this.backdrop?.play();
     this.wasPlayingLastFrame = true;
     updatePlayPauseButton(this.refs, 'playing');
     this.refreshLiveStatusPill();
@@ -1253,7 +1224,7 @@ export class KaraokeAppController {
     if (this.playback.getIsPlaying()) {
       this.wasPlayingLastFrame = false;
       await this.playback.pause();
-      this.ytPlayer.pause();
+      this.backdrop?.pause();
       updatePlayPauseButton(this.refs, this.hasLoadedTrack ? 'ready' : 'idle');
       this.applyPitchCue(null);
       this.refreshLiveStatusPill();
@@ -1281,7 +1252,7 @@ export class KaraokeAppController {
       micNowActive &&
       this.hasLoadedTrack &&
       this.playback.getDuration() > 0 &&
-      !this.captureSnapshot.active &&
+      !this.importSnapshot.active &&
       !this.playback.getIsPlaying()
     ) {
       await this.startPlayback();
@@ -1292,7 +1263,7 @@ export class KaraokeAppController {
     this.playback.seek(timeSec);
     this.simSinger.resetClock();
     this.pitchCanvas.clearLiveState();
-    this.ytPlayer.syncToMasterClock(timeSec);
+    this.backdrop?.syncToMasterClock(timeSec);
     this.lyricsOverlay.update(timeSec);
     this.refs.currentTimeEl.textContent = formatTime(timeSec);
     this.refs.scrubSlider.value = timeSec.toFixed(2);
@@ -1329,37 +1300,11 @@ export class KaraokeAppController {
 
   private wireControls(): void {
     bindStageControls(this.refs, {
-      onSubmitYouTubeUrl: (url) => {
+      onChooseSongFile: (file) => {
         this.setSettingsOpen(false);
-        if (parseYouTubeUrl(url)) {
-          this.cancelAiPrecisionSync(false);
-          if (this.playback.getIsPlaying()) {
-            this.wasPlayingLastFrame = false;
-            void this.playback.pause();
-            this.ytPlayer.pause();
-            updatePlayPauseButton(this.refs, 'idle');
-          }
-          this.pendingPlainLyrics = null;
-          this.activeLyricsTrack = null;
-          this.activeLyricsPlain = '';
-          this.romajiEnrichmentSeq += 1;
-          this.activeLyricCandidates = [];
-          this.activeLyricConfidence = 'none';
-          this.activeLyricDurationSec = undefined;
-          this.activeLyricDurationMismatchReason = null;
-          this.knownVideoDurationSec = 0;
-          this.lyricsConfirmedByUser = false;
-          this.lyricUserOffsetMs = 0;
-          this.syncLyricOffsetUi();
-          this.captureFlow.setManualLyricsOverride(null);
-          this.captureFlow.setPendingPlainLyrics(null);
-          this.lyricsOverlay.setTrack(null, 0);
-          this.updateLyricsPresenceUi(false);
-          this.syncAiPrecisionSettingsUi();
-          setMicReadyPromptVisible(this.refs, false);
-          setLyricsConfirmPromptVisible(this.refs, false);
-        }
-        void this.captureFlow.startFromYouTubeUrl(url, this.resolveActiveModelUrl(), this.advancedSeparation);
+        this.clearStage();
+        this.refs.songFileNameEl.textContent = file.name;
+        void this.songImport.startFromFile(file, this.resolveActiveModelUrl(), this.advancedSeparation);
       },
       onTogglePlayPause: () => void this.togglePlayPause(),
       onJumpToVocals: () => this.seekTo(Math.max(0, this.activeVocalEntrySec - 0.8)),
@@ -1426,18 +1371,18 @@ export class KaraokeAppController {
             'warning',
           );
         }
-        void this.captureFlow.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
+        void this.songImport.preloadModel(this.resolveActiveModelUrl(), this.advancedSeparation);
       },
       onAdvancedModelUrlChange: (url) => {
         this.modals.saveOnnxModelUrl(url);
         if (this.advancedSeparation && url) {
-          void this.captureFlow.preloadModel(url, true);
+          void this.songImport.preloadModel(url, true);
         }
       },
       onToggleAiPrecisionSync: () => {
         this.aiPrecisionSyncEnabled = !this.aiPrecisionSyncEnabled;
         saveAiPrecisionSync(this.aiPrecisionSyncEnabled);
-        this.captureFlow.setAiPrecisionSyncEnabled(this.aiPrecisionSyncEnabled);
+        this.songImport.setAiPrecisionSyncEnabled(this.aiPrecisionSyncEnabled);
         this.syncAiPrecisionSettingsUi();
         if (this.aiPrecisionSyncEnabled && !this.aiSyncModelCached) {
           void isCtcModelCached()
@@ -1478,7 +1423,7 @@ export class KaraokeAppController {
         const clamped = Math.max(0.4, Math.min(0.85, Math.round(clarityMin * 100) / 100));
         this.melodyClarityMin = clamped;
         saveMelodyClarity(clamped);
-        this.captureFlow.setMelodyClarityMin(clamped);
+        this.songImport.setMelodyClarityMin(clamped);
         this.reextractActiveMelodyLive();
       },
       onOpenLyricsModal: () => this.openLyricsPickerModal(),
@@ -1503,15 +1448,56 @@ export class KaraokeAppController {
         setLyricsConfirmPromptVisible(this.refs, false);
         updateTrackLyricsPill(this.refs, this.hasLoadedLyrics, false);
       },
-      onCaptureSave: () => void this.captureFlow.stopAndSaveToCache(),
-      onCaptureCancel: () => {
+      onImportFinishEarly: () => this.songImport.finishEarly(),
+      onImportCancel: () => {
         if (this.aiSyncAbort !== null) {
           this.cancelAiPrecisionSync(true);
           return;
         }
-        void this.captureFlow.abortActiveCapture();
+        this.songImport.cancelImport();
+        this.clearStage();
       },
     });
+  }
+
+  /** Unload the current song and return the stage to its empty state. */
+  private clearStage(): void {
+    this.cancelAiPrecisionSync(false);
+    this.playback.unload();
+    this.unmountBackdrop();
+    this.hasLoadedTrack = false;
+    this.hasStartedPlayback = false;
+    this.wasPlayingLastFrame = false;
+    this.activeSongMetadata = null;
+    this.activeTrackBuffers = null;
+    this.activeVocalMono16k = null;
+    this.activeDurationSec = 0;
+    this.pendingPlainLyrics = null;
+    this.activeLyricsTrack = null;
+    this.activeLyricsPlain = '';
+    this.romajiEnrichmentSeq += 1;
+    this.activeLyricCandidates = [];
+    this.activeLyricConfidence = 'none';
+    this.activeLyricDurationSec = undefined;
+    this.activeLyricDurationMismatchReason = null;
+    this.knownSongDurationSec = 0;
+    this.lyricsConfirmedByUser = false;
+    this.lyricUserOffsetMs = 0;
+    this.syncLyricOffsetUi();
+    this.lyricsOverlay.setHasActiveSong(false);
+    this.lyricsOverlay.setTrack(null, 0);
+    this.updateLyricsPresenceUi(false);
+    this.setNoteBars([], true);
+    setMicReadyPromptVisible(this.refs, false);
+    setLyricsConfirmPromptVisible(this.refs, false);
+    updatePlayPauseButton(this.refs, 'idle');
+    this.setAmbientThumbnail(undefined);
+    this.refs.trackTitleEl.textContent = EMPTY_STAGE_TITLE;
+    this.refs.trackArtistEl.textContent = EMPTY_STAGE_HINT;
+    this.refs.trackSourceBadge.classList.add('hidden');
+    this.refs.durationEl.textContent = formatTime(0);
+    this.refs.songFileNameEl.textContent = FILE_PICKER_HINT;
+    this.refreshLiveStatusPill();
   }
 
   private setSettingsOpen(open: boolean): void {
@@ -1547,7 +1533,7 @@ export class KaraokeAppController {
       if (!playing && this.wasPlayingLastFrame) {
         this.wasPlayingLastFrame = false;
         updatePlayPauseButton(this.refs, this.hasLoadedTrack ? 'ready' : 'idle');
-        this.ytPlayer.pause();
+        this.backdrop?.pause();
         this.applyPitchCue(null);
         if (this.micSession.isActive()) {
           this.micSession.stop();
@@ -1563,15 +1549,11 @@ export class KaraokeAppController {
         this.wasPlayingLastFrame = true;
       }
 
-      if (nowMs - this.lastYtSyncMs >= YT_SYNC_INTERVAL_MS) {
-        this.lastYtSyncMs = nowMs;
-        if (playing) this.ytPlayer.syncToMasterClock(songTime);
-        const ytDur = this.ytPlayer.getDurationSec();
-        if (ytDur > 0 && Math.abs(ytDur - this.knownVideoDurationSec) >= 1) {
-          this.evaluateActiveLyricsForVideoDuration(ytDur);
-        }
-        this.refs.ytBackdropLayer.style.opacity =
-          this.videoBackgroundVisible && !this.ytPlayer.isAdOrUnsynced() ? '1' : '0';
+      if (nowMs - this.lastVideoSyncMs >= VIDEO_SYNC_INTERVAL_MS) {
+        this.lastVideoSyncMs = nowMs;
+        if (playing) this.backdrop?.syncToMasterClock(songTime);
+        this.refs.videoBackdropLayer.style.opacity =
+          this.videoBackgroundVisible && !this.isBackdropUnavailable() ? '1' : '0';
         this.refreshLiveStatusPill();
       }
 
@@ -1581,29 +1563,25 @@ export class KaraokeAppController {
   }
 }
 
-function describeStageLoadingMessage(snap: CaptureFlowSnapshot): string | null {
-  if (!snap.active || snap.status === 'error') {
-    return null;
+function describeStageLoadingMessage(snap: ImportSnapshot): string | null {
+  switch (snap.status) {
+    case 'reading-file':
+      return 'Reading your file…';
+    case 'loading-model':
+      return 'Loading vocal removal model…';
+    case 'separating':
+      return 'Removing vocals…';
+    case 'syncing':
+      return 'Syncing lyrics…';
+    case 'idle':
+    case 'error':
+      return null;
   }
-  if (snap.status === 'loading-model') {
-    return 'Loading vocal removal model…';
-  }
-  if (snap.status === 'requesting-tab') {
-    return 'Confirm tab share to capture YouTube audio…';
-  }
-  if (
-    snap.status === 'paused' &&
-    (snap.ytRecordingStatus === 'buffering' || snap.ytRecordingStatus === 'loading')
-  ) {
-    return 'Buffering YouTube audio…';
-  }
-  if (snap.status === 'paused') {
-    return 'YouTube paused — recording held…';
-  }
-  if (snap.capturedSec < 1.0) {
-    return 'Buffering YouTube audio…';
-  }
-  return 'Recording & separating vocals…';
+}
+
+/** Length of the whole song, even when the user stopped early and only its start was prepared. */
+function songLengthSec(metadata: SongMetadata): number {
+  return metadata.fullDurationSec ?? metadata.durationSec;
 }
 
 function loadSavedMelodyClarity(): number {
@@ -1742,21 +1720,16 @@ function buildStep5AiSyncSnapshot(
   percent: number,
   indeterminate: boolean,
   durationSec: number,
-): CaptureFlowSnapshot {
+): ImportSnapshot {
   return {
     active: true,
-    status: 'streaming',
-    stageStep: 5,
+    status: 'syncing',
     modelReady: true,
     lyricsReady: true,
-    isRecording: false,
+    fileReady: true,
     message,
-    capturedSec: durationSec,
     separatedSec: durationSec,
-    bufferAheadSec: durationSec,
-    targetInitialBufferSec: 15,
     totalDurationSec: durationSec,
-    pendingChunks: 0,
     modelId: 'mdx-voc-ft-webgpu',
     isPreviewDsp: false,
     aiSyncProgress: { message, percent, indeterminate },

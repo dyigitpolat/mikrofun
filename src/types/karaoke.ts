@@ -1,5 +1,5 @@
 /**
- * Shared TypeScript contracts for the pure-browser Desktop Chrome Karaoke App.
+ * Shared TypeScript contracts for the pure-browser Karaoke App.
  *
  * All four feature modules (`src/audio/`, `src/lyrics/`, `src/pitch/`, `src/ui/`)
  * import exclusively from this contract module to keep boundaries explicit and
@@ -7,22 +7,12 @@
  */
 
 // ---------------------------------------------------------------------------
-// 1. YouTube Reference, Song Metadata & Audio Capture / Separation / Cache
+// 1. Song Metadata, File Import, Vocal Separation & Cache
 // ---------------------------------------------------------------------------
-
-/** Parsed reference to a YouTube video URL or 11-character video ID. */
-export interface YouTubeVideoRef {
-  /** Canonical 11-character YouTube video identifier (e.g. "5qChxU4BHVE"). */
-  readonly videoId: string;
-  /** Original user-provided URL or normalized watch URL. */
-  readonly url: string;
-  /** Optional start timestamp parsed from `t=` / `start=` query parameter (seconds). */
-  readonly startSeconds?: number;
-}
 
 /** Normalized track metadata used for UI display, OPFS cache keying, and lyrics lookup. */
 export interface SongMetadata {
-  /** Stable track key (YouTube videoId or demo slug such as "altin-gun"). */
+  /** Stable track key (content hash of the uploaded file, or a YouTube videoId for older saved songs). */
   readonly id: string;
   /** Cleaned song title (stripped of "[4K]", "(Official Video)", etc.). */
   readonly title: string;
@@ -32,15 +22,19 @@ export interface SongMetadata {
   readonly album?: string;
   /** Optional ISO-639-1 language code (e.g. "tr", "ko", "en", "de"). */
   readonly language?: string;
-  /** Full track or clip duration in seconds. */
+  /** Duration of the prepared audio in seconds. */
   readonly durationSec: number;
-  /** Optional YouTube video ID for darkened IFrame backdrop or SponsorBlock lookup. */
+  /** Full length of the uploaded file, set only when the user stopped early and kept just the start. */
+  readonly fullDurationSec?: number;
+  /** MIME type of the uploaded video shown as the stage backdrop (absent for audio-only files). */
+  readonly videoType?: string;
+  /** YouTube video ID of an older saved song, for its IFrame backdrop and SponsorBlock lookup. */
   readonly youtubeVideoId?: string;
-  /** Optional raw YouTube video title prior to cleanup. */
+  /** Optional raw title (file name or YouTube title) prior to cleanup. */
   readonly rawTitle?: string;
   /** Optional YouTube channel name (used as artist fallback). */
   readonly channelName?: string;
-  /** Optional album art or thumbnail URL. */
+  /** Optional album art or thumbnail URL (a data URL for uploaded files). */
   readonly thumbnailUrl?: string;
 }
 
@@ -53,15 +47,13 @@ export type SeparationModelId =
   | 'roformer-webgpu'
   | 'preseparated-demo';
 
-/** Lifecycle phase of the 10-second rolling tab-audio capture pipeline. */
-export type CaptureStatus =
+/** Lifecycle phase while turning an uploaded file into a karaoke song. */
+export type ImportStatus =
   | 'idle'
+  | 'reading-file'
   | 'loading-model'
-  | 'requesting-tab'
-  | 'buffering-initial'
-  | 'streaming'
-  | 'paused'
-  | 'stopped'
+  | 'separating'
+  | 'syncing'
   | 'error';
 
 /** Lifecycle phase while downloading and compiling a vocal-separation model. */
@@ -82,8 +74,8 @@ export interface ModelLoadProgress {
   readonly message: string;
 }
 
-/** Typed playback status for the YouTube IFrame visual backdrop. */
-export type YouTubePlaybackStatus =
+/** Typed playback status for the on-stage video backdrop. */
+export type VideoPlaybackStatus =
   | 'idle'
   | 'loading'
   | 'playing'
@@ -93,34 +85,13 @@ export type YouTubePlaybackStatus =
   | 'ambient-fallback'
   | 'error';
 
-/** Observable state of live Chrome `getDisplayMedia` tab-audio capture and rolling buffer. */
-export interface CaptureState {
-  readonly status: CaptureStatus;
-  /** Configured rolling chunk length in seconds (default: 10). */
-  readonly chunkDurationSec: number;
-  /** Total captured duration accumulated so far in seconds. */
-  readonly capturedDurationSec: number;
-  /** Total separated duration ready for playback in seconds. */
-  readonly separatedDurationSec: number;
-  /** Current lead-time buffer ahead of karaoke playhead in seconds. */
-  readonly bufferAheadSec: number;
-  /** Active separation model used for incoming chunks. */
-  readonly modelId: SeparationModelId;
-  /** True when the browser provides WebGPU for neural ONNX separation. */
-  readonly webgpuAvailable: boolean;
-  /** Number of chunks currently queued for Worker separation. */
-  readonly pendingChunks: number;
-  /** Human-readable error message when `status === 'error'`. */
-  readonly errorMessage?: string;
-}
-
-/** A single rolling stereo PCM audio window captured from the shared browser tab. */
+/** One stereo PCM window of the song, cut for vocal separation. */
 export interface AudioChunk {
   /** Monotonic zero-based chunk index. */
   readonly index: number;
   /** Start timestamp of this chunk in the song timeline (seconds). */
   readonly startSec: number;
-  /** Duration of this chunk in seconds (typically ~10.0 s). */
+  /** Duration of this chunk in seconds (typically 8-10 s). */
   readonly durationSec: number;
   /** Sample rate of `left` and `right` PCM arrays (typically 44100 or 48000 Hz). */
   readonly sampleRate: number;

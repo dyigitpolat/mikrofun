@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { LyricLine, MicPitchSample, NoteBar } from '../types/karaoke';
 import {
   DEFAULT_OFFLINE_CLARITY_MIN,
@@ -13,6 +13,7 @@ import {
   hzToMidi,
   midiToHz,
   midiToNoteName,
+  readDeviceLatency,
   scoreSemitoneError,
   signedSemitoneError,
 } from './index';
@@ -144,6 +145,20 @@ describe('Mic tracker helpers (micTracker.ts)', () => {
     );
     // 0.01 + 0.025 + 0.021 + 0.04 + 0.07 = 0.166 s
     expect(sec).toBeCloseTo(0.166, 4);
+  });
+
+  it('never touches outputLatency in Firefox, where reading it can freeze the page', () => {
+    const readOutputLatency = vi.fn(() => 0.025);
+    const ctx = {
+      baseLatency: 0.01,
+      get outputLatency() {
+        return readOutputLatency();
+      },
+    };
+    const firefox = 'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0';
+    expect(readDeviceLatency(ctx, firefox)).toEqual({ baseLatency: 0.01, outputLatency: 0 });
+    expect(readOutputLatency).not.toHaveBeenCalled();
+    expect(readDeviceLatency(ctx, 'Mozilla/5.0 Chrome/150.0 Safari/537.36').outputLatency).toBe(0.025);
   });
 });
 

@@ -1,22 +1,12 @@
 /**
- * Sample-accurate Web Audio master clock and dual-mode karaoke playback engine.
+ * Sample-accurate Web Audio master clock and stem mixer for karaoke playback.
  *
- * Supports two playback modes under one unified API:
- *  1. **Full-track seekable mode** (1-click Demo tracks & OPFS-cached songs):
- *     Decodes complete instrumental, isolated vocal, and optional original mix buffers
- *     with lockstep start/pause/seek and 15 ms click-free gain crossfades.
- *  2. **Streaming rolling-chunk mode** (live Chrome tab-capture karaoke):
- *     Schedules Hann-windowed `SeparatedChunk`s sample-accurately onto the Web Audio
- *     timeline as they emerge from `separation.worker.ts`, holding playback until the
- *     initial ~10-second lookahead buffer is filled.
+ * Plays complete instrumental, isolated vocal, and optional original mix buffers with
+ * lockstep start/pause/seek and 15 ms click-free gain crossfades.
  */
-
-import type { SeparatedChunk } from '../types/karaoke';
-import { createCrossfadeWindow } from './overlapAdd';
 
 const CROSSFADE_SEC = 0.015;
 const MAX_GUIDE_VOCAL_LEVEL = 0.4;
-const DEFAULT_INITIAL_STREAM_BUFFER_SEC = 10.0;
 
 /** Active audio monitoring mode for instant A/B listening on the karaoke stage. */
 export type PlaybackMonitorMode = 'karaoke' | 'original' | 'vocals-only';
@@ -28,20 +18,11 @@ export interface TrackAudioUrls {
   readonly originalUrl?: string;
 }
 
-/** Pre-decoded Web Audio buffers for full-track mode (e.g. restored from OPFS). */
+/** Pre-decoded Web Audio buffers for full-track mode (freshly separated or restored from OPFS). */
 export interface TrackAudioBuffers {
   readonly instrumental: AudioBuffer;
   readonly vocals: AudioBuffer;
   readonly original?: AudioBuffer;
-}
-
-export interface StreamingModeOptions {
-  readonly sampleRate: number;
-  readonly overlapSec: number;
-  /** Seconds of separated audio to buffer before starting playback (default: `10.0`). */
-  readonly initialBufferSec?: number;
-  /** Fired once the initial buffer threshold is met and streaming playback starts. */
-  readonly onStreamReady?: () => void;
 }
 
 /**
@@ -60,16 +41,6 @@ export class KaraokePlaybackEngine {
   private isPlaying = false;
   private playStartCtxTime = 0;
   private pausedOffsetSec = 0;
-
-  // Streaming rolling-chunk mode state
-  private streamingActive = false;
-  private streamOverlapSec = 1.5;
-  private streamInitialBufferSec = DEFAULT_INITIAL_STREAM_BUFFER_SEC;
-  private streamOnReady?: () => void;
-  private streamOriginCtxTime: number | null = null;
-  private streamBufferedDurationSec = 0;
-  private pendingStreamChunks: SeparatedChunk[] = [];
-  private scheduledStreamCount = 0;
 
   // Mixer parameters
   private masterVolume = 0.9;
@@ -104,7 +75,6 @@ export class KaraokePlaybackEngine {
   /** Load full-track stereo stems by fetching and decoding MP3/WAV URLs in parallel. */
   async loadFromUrls(urls: TrackAudioUrls): Promise<number> {
     this.stopAllSources();
-    this.clearStreamingState();
 
     const ctx = this.ensureAudioGraph();
     const [instrumental, vocals, original] = await Promise.all([
@@ -127,7 +97,6 @@ export class KaraokePlaybackEngine {
   /** Load full-track stereo stems directly from decoded `AudioBuffer`s (e.g. OPFS cache). */
   loadFromBuffers(buffers: TrackAudioBuffers): number {
     this.stopAllSources();
-    this.clearStreamingState();
     this.ensureAudioGraph();
 
     this.fullBuffers = buffers;
@@ -137,123 +106,12 @@ export class KaraokePlaybackEngine {
     return buffers.instrumental.duration;
   }
 
-  /**
-   * Prepare the engine for streaming rolling-chunk playback from live tab capture.
-   * Audio begins playing automatically once `initialBufferSec` has been enqueued.
-   */
-  startStreamingMode(options: StreamingModeOptions): void {
+  /** Stop playback and drop the loaded song so nothing is left to play. */
+  unload(): void {
     this.stopAllSources();
     this.fullBuffers = null;
-    this.clearStreamingState();
-    this.ensureAudioGraph();
-
-    this.streamingActive = true;
-    this.streamOverlapSec = options.overlapSec;
-    this.streamInitialBufferSec = options.initialBufferSec ?? DEFAULT_INITIAL_STREAM_BUFFER_SEC;
-    this.streamOnReady = options.onStreamReady;
-  }
-
-  /**
-   * Schedule a newly separated chunk onto the Web Audio streaming timeline.
-   * Applies a COLA Hann crossfade window so adjacent scheduled `AudioBufferSourceNode`s
-   * sum cleanly in Web Audio's mixer with zero boundary clicks.
-   */
-  async enqueueSeparatedChunk(chunk: SeparatedChunk): Promise<void> {
-    if (!this.streamingActive) {
-      throw new Error('Call startStreamingMode() before enqueuing separated chunks.');
-    }
-    const ctx = this.ensureAudioGraph();
-    this.streamBufferedDurationSec = Math.max(
-      this.streamBufferedDurationSec,
-      chunk.startSec + chunk.durationSec
-    );
-
-    if (this.streamOriginCtxTime === null) {
-      this.pendingStreamChunks.push(chunk);
-      if (this.streamBufferedDurationSec < this.streamInitialBufferSec) {
-        return;
-      }
-      if (ctx.state === 'suspended') {
-        await ctx.resume();
-      }
-      // Schedule 60 ms ahead of `ctx.currentTime` so the audio render thread never drops frame 0.
-      this.streamOriginCtxTime = ctx.currentTime + 0.06;
-      this.isPlaying = true;
-      this.applyMixerGains(true);
-
-      const queued = this.pendingStreamChunks;
-      this.pendingStreamChunks = [];
-      for (const item of queued) {
-        this.scheduleWindowedChunk(ctx, item);
-      }
-      this.streamOnReady?.();
-      return;
-    }
-
-    this.scheduleWindowedChunk(ctx, chunk);
-  }
-
-  private scheduleWindowedChunk(ctx: AudioContext, chunk: SeparatedChunk): void {
-    if (this.streamOriginCtxTime === null || !this.instrumentalGain || !this.vocalGain) {
-      return;
-    }
-    const length = Math.min(
-      chunk.instrumentalLeft.length,
-      chunk.instrumentalRight.length,
-      chunk.vocalLeft.length,
-      chunk.vocalRight.length
-    );
-    if (length === 0) {
-      return;
-    }
-
-    const overlapSamples = Math.round(this.streamOverlapSec * chunk.sampleRate);
-    const isFirst = this.scheduledStreamCount === 0 && chunk.startSec === 0;
-    const win = createCrossfadeWindow(length, overlapSamples, isFirst, false);
-
-    const instBuf = buildWindowedStereoBuffer(
-      ctx,
-      chunk.instrumentalLeft,
-      chunk.instrumentalRight,
-      win,
-      chunk.sampleRate
-    );
-    const vocBuf = buildWindowedStereoBuffer(
-      ctx,
-      chunk.vocalLeft,
-      chunk.vocalRight,
-      win,
-      chunk.sampleRate
-    );
-
-    const when = this.streamOriginCtxTime + chunk.startSec;
-    const now = ctx.currentTime;
-    const startOffset = when < now ? now - when : 0;
-    const startAt = Math.max(now, when);
-    if (startOffset >= instBuf.duration) {
-      this.scheduledStreamCount += 1;
-      return;
-    }
-
-    const instNode = ctx.createBufferSource();
-    instNode.buffer = instBuf;
-    instNode.connect(this.instrumentalGain);
-
-    const vocNode = ctx.createBufferSource();
-    vocNode.buffer = vocBuf;
-    vocNode.connect(this.vocalGain);
-
-    instNode.start(startAt, startOffset);
-    vocNode.start(startAt, startOffset);
-    this.activeSources.push(instNode, vocNode);
-    this.scheduledStreamCount += 1;
-
-    instNode.onended = () => {
-      this.pruneEndedSource(instNode);
-    };
-    vocNode.onended = () => {
-      this.pruneEndedSource(vocNode);
-    };
+    this.pausedOffsetSec = 0;
+    this.isPlaying = false;
   }
 
   /** Start or resume playback (must be called inside a user gesture on first play). */
@@ -263,10 +121,6 @@ export class KaraokePlaybackEngine {
       await ctx.resume();
     }
 
-    if (this.streamingActive) {
-      this.isPlaying = this.streamOriginCtxTime !== null;
-      return;
-    }
     if (!this.fullBuffers || this.isPlaying) {
       return;
     }
@@ -278,11 +132,6 @@ export class KaraokePlaybackEngine {
     if (!this.ctx) {
       return;
     }
-    if (this.streamingActive) {
-      await this.ctx.suspend();
-      this.isPlaying = false;
-      return;
-    }
     if (!this.isPlaying) {
       return;
     }
@@ -291,9 +140,9 @@ export class KaraokePlaybackEngine {
     this.isPlaying = false;
   }
 
-  /** Seek to `timeSec` in full-track mode (ignored during live rolling streaming). */
+  /** Seek to `timeSec`. */
   seek(timeSec: number): void {
-    if (this.streamingActive || !this.fullBuffers) {
+    if (!this.fullBuffers) {
       return;
     }
     const clamped = Math.max(0, Math.min(timeSec, this.fullBuffers.instrumental.duration));
@@ -308,12 +157,6 @@ export class KaraokePlaybackEngine {
     if (!this.ctx) {
       return this.pausedOffsetSec;
     }
-    if (this.streamingActive) {
-      if (this.streamOriginCtxTime === null) {
-        return 0;
-      }
-      return Math.max(0, this.ctx.currentTime - this.streamOriginCtxTime);
-    }
     if (!this.isPlaying) {
       return this.pausedOffsetSec;
     }
@@ -323,17 +166,7 @@ export class KaraokePlaybackEngine {
   }
 
   getDuration(): number {
-    if (this.streamingActive) {
-      return this.streamBufferedDurationSec;
-    }
     return this.fullBuffers?.instrumental.duration ?? 0;
-  }
-
-  getBufferAheadSec(): number {
-    if (!this.streamingActive) {
-      return Math.max(0, this.getDuration() - this.getCurrentTime());
-    }
-    return Math.max(0, this.streamBufferedDurationSec - this.getCurrentTime());
   }
 
   getIsPlaying(): boolean {
@@ -372,7 +205,6 @@ export class KaraokePlaybackEngine {
   /** Stop playback, release all audio nodes, and close the AudioContext. */
   async destroy(): Promise<void> {
     this.stopAllSources();
-    this.clearStreamingState();
     this.fullBuffers = null;
     this.isPlaying = false;
     this.pausedOffsetSec = 0;
@@ -472,22 +304,6 @@ export class KaraokePlaybackEngine {
     }
     this.activeSources = [];
   }
-
-  private pruneEndedSource(target: AudioBufferSourceNode): void {
-    const idx = this.activeSources.indexOf(target);
-    if (idx >= 0) {
-      this.activeSources.splice(idx, 1);
-    }
-  }
-
-  private clearStreamingState(): void {
-    this.streamingActive = false;
-    this.streamOriginCtxTime = null;
-    this.streamBufferedDurationSec = 0;
-    this.pendingStreamChunks = [];
-    this.scheduledStreamCount = 0;
-    this.streamOnReady = undefined;
-  }
 }
 
 function rampGain(param: AudioParam, target: number, now: number, rampSec: number): void {
@@ -507,23 +323,4 @@ async function fetchAndDecode(ctx: AudioContext, url: string): Promise<AudioBuff
   }
   const arrayBuffer = await response.arrayBuffer();
   return ctx.decodeAudioData(arrayBuffer);
-}
-
-function buildWindowedStereoBuffer(
-  ctx: AudioContext,
-  left: Float32Array,
-  right: Float32Array,
-  win: Float32Array,
-  sampleRate: number
-): AudioBuffer {
-  const len = Math.min(left.length, right.length, win.length);
-  const buffer = ctx.createBuffer(2, len, sampleRate);
-  const outL = buffer.getChannelData(0);
-  const outR = buffer.getChannelData(1);
-  for (let i = 0; i < len; i++) {
-    const w = win[i] ?? 1.0;
-    outL[i] = (left[i] ?? 0) * w;
-    outR[i] = (right[i] ?? 0) * w;
-  }
-  return buffer;
 }

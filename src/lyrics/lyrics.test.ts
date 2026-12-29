@@ -399,14 +399,14 @@ describe('lrclibClient & SponsorBlock guard', () => {
     const mismatchCheck = checkLyricsDurationMatch(studioTrack, 215, 252);
     expect(mismatchCheck.isMismatch).toBe(true);
     expect(mismatchCheck.reason).toBe(
-      'These lyrics are for a 3:35 version, but this video is 4:12 — pick another match or paste your own?',
+      'These lyrics are for a 3:35 version, but this song is 4:12 — pick another match or paste your own?',
     );
 
     // Synced lyrics running past end of video (> videoDuration + 3 s) -> mismatch
     const overflowCheck = checkLyricsDurationMatch(studioTrack, 180, 180);
     expect(overflowCheck.isMismatch).toBe(true);
     expect(overflowCheck.reason).toBe(
-      'These lyrics run past the end of this video — pick another match or paste your own?',
+      'These lyrics run past the end of this song — pick another match or paste your own?',
     );
 
     // Re-ranking prefers 3:35 studio over 4:12 live when video is 3:36 (without letting unrelated song overtake)

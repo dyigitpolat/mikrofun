@@ -7,6 +7,7 @@
  * Gracefully degrades to a safe no-op in private browsing or non-OPFS test environments.
  */
 
+import type { OpfsWriteRequest, OpfsWriteResponse } from './opfsWriter.worker';
 import type {
   CachedSongEntry,
   LyricsTrack,
@@ -19,6 +20,7 @@ const ROOT_DIR_NAME = 'karaoke-songs-v1';
 const META_FILE = 'meta.json';
 const INST_FILE = 'instrumental.f32';
 const VOC_FILE = 'vocals.f32';
+const VIDEO_FILE = 'video.bin';
 
 /** Narrow extension covering OPFS directory iteration under standard TS DOM libs. */
 interface IterableDirectoryHandle extends FileSystemDirectoryHandle {
@@ -48,6 +50,8 @@ export interface CachedSongData {
   readonly vocalRight: Float32Array;
   readonly lyrics?: LyricsTrack;
   readonly pitchBars?: readonly NoteBar[];
+  /** The uploaded video, for the stage backdrop. */
+  readonly video?: Blob;
 }
 
 interface StoredMetaEnvelope {
@@ -68,7 +72,7 @@ export function buildCacheKey(videoId: string, modelId?: SeparationModelId): str
   return `${safeId}__${safeModel}`;
 }
 
-function interleaveStereo(left: Float32Array, right: Float32Array): Float32Array {
+function interleaveStereo(left: Float32Array, right: Float32Array): Float32Array<ArrayBuffer> {
   const n = Math.min(left.length, right.length);
   const interleaved = new Float32Array(n * 2);
   for (let i = 0; i < n; i++) {
@@ -89,22 +93,47 @@ function deinterleaveStereo(interleaved: Float32Array): { left: Float32Array; ri
   return { left, right };
 }
 
-async function writeBinaryFile(
-  dir: FileSystemDirectoryHandle,
+/** Write one file inside `songDir` (`<rootName>/<cacheKey>/<name>`) and return its size in bytes. */
+async function writeFile(
+  rootName: string,
+  songDir: FileSystemDirectoryHandle,
   name: string,
-  data: Uint8Array
+  data: Blob
 ): Promise<number> {
-  const fileHandle = await dir.getFileHandle(name, { create: true });
+  const fileHandle = await songDir.getFileHandle(name, { create: true });
+  if (typeof fileHandle.createWritable !== 'function') {
+    await writeFileInWorker({ directories: [rootName, songDir.name], name, data });
+    return data.size;
+  }
   const writable = await fileHandle.createWritable();
   try {
-    // Copy into a standalone ArrayBuffer so TypeScript's strict BufferSource check is satisfied.
-    const standalone = new ArrayBuffer(data.byteLength);
-    new Uint8Array(standalone).set(data);
-    await writable.write(standalone);
-  } finally {
-    await writable.close();
+    await writable.write(data);
+  } catch (error) {
+    await writable.abort().catch(() => undefined);
+    throw error;
   }
-  return data.byteLength;
+  await writable.close();
+  return data.size;
+}
+
+function writeFileInWorker(request: OpfsWriteRequest): Promise<void> {
+  const worker = new Worker(new URL('./opfsWriter.worker.ts', import.meta.url), { type: 'module' });
+  return new Promise<void>((resolve, reject) => {
+    worker.onmessage = (event: MessageEvent<OpfsWriteResponse>) => {
+      if (event.data === null) resolve();
+      else reject(new Error(event.data));
+    };
+    worker.onerror = (event) => reject(new Error(event.message || 'Storage worker failed.'));
+    worker.postMessage(request);
+  }).finally(() => worker.terminate());
+}
+
+async function getFileIfExists(dir: FileSystemDirectoryHandle, name: string): Promise<File | null> {
+  try {
+    return await (await dir.getFileHandle(name)).getFile();
+  } catch {
+    return null;
+  }
 }
 
 async function readBinaryFile(dir: FileSystemDirectoryHandle, name: string): Promise<ArrayBuffer> {
@@ -118,6 +147,8 @@ async function readBinaryFile(dir: FileSystemDirectoryHandle, name: string): Pro
  */
 export class SongOpfsCache {
   private readonly rootName: string;
+  /** Writes run one at a time: overlapping saves of the same song would corrupt or reject. */
+  private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(rootName: string = ROOT_DIR_NAME) {
     this.rootName = rootName;
@@ -125,7 +156,7 @@ export class SongOpfsCache {
 
   /** Return `true` when browser OPFS (`navigator.storage.getDirectory`) is available. */
   async isAvailable(): Promise<boolean> {
-    return (await this.openRootDir(false)) !== null;
+    return (await this.openRootDir(true)) !== null;
   }
 
   private async openRootDir(create: boolean): Promise<IterableDirectoryHandle | null> {
@@ -146,7 +177,42 @@ export class SongOpfsCache {
   }
 
   /** Save separated stereo stems + optional lyrics & pitch bars into OPFS. */
-  async saveSong(input: CachedSongSaveInput): Promise<CachedSongEntry | null> {
+  saveSong(input: CachedSongSaveInput): Promise<CachedSongEntry | null> {
+    return this.enqueueWrite(() => this.writeSong(input));
+  }
+
+  /**
+   * Store the uploaded video next to an already-saved song so replays keep their backdrop.
+   * Returns `false` when there is no room or no storage; the song itself is unaffected.
+   */
+  saveVideo(songId: string, modelId: SeparationModelId, video: Blob): Promise<boolean> {
+    return this.enqueueWrite(async () => {
+      const root = await this.openRootDir(false);
+      if (!root) {
+        return false;
+      }
+      try {
+        const songDir = await root.getDirectoryHandle(buildCacheKey(songId, modelId));
+        try {
+          await writeFile(this.rootName, songDir, VIDEO_FILE, video);
+          return true;
+        } catch {
+          await songDir.removeEntry(VIDEO_FILE).catch(() => undefined);
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  private enqueueWrite<T>(write: () => Promise<T>): Promise<T> {
+    const result = this.writeQueue.then(write);
+    this.writeQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  private async writeSong(input: CachedSongSaveInput): Promise<CachedSongEntry | null> {
     const root = await this.openRootDir(true);
     if (!root) {
       return null;
@@ -159,16 +225,8 @@ export class SongOpfsCache {
     const vocInterleaved = interleaveStereo(input.vocalLeft, input.vocalRight);
     const numSamples = Math.min(input.instrumentalLeft.length, input.vocalLeft.length);
 
-    const instBytes = await writeBinaryFile(
-      songDir,
-      INST_FILE,
-      new Uint8Array(instInterleaved.buffer, instInterleaved.byteOffset, instInterleaved.byteLength)
-    );
-    const vocBytes = await writeBinaryFile(
-      songDir,
-      VOC_FILE,
-      new Uint8Array(vocInterleaved.buffer, vocInterleaved.byteOffset, vocInterleaved.byteLength)
-    );
+    const instBytes = await writeFile(this.rootName, songDir, INST_FILE, new Blob([instInterleaved]));
+    const vocBytes = await writeFile(this.rootName, songDir, VOC_FILE, new Blob([vocInterleaved]));
 
     const provisionalEntry: CachedSongEntry = {
       cacheKey,
@@ -188,8 +246,12 @@ export class SongOpfsCache {
       ...(input.lyrics ? { lyrics: input.lyrics } : {}),
       ...(input.pitchBars ? { pitchBars: input.pitchBars } : {}),
     };
-    const metaEncoded = new TextEncoder().encode(JSON.stringify(envelope));
-    const metaBytes = await writeBinaryFile(songDir, META_FILE, metaEncoded);
+    const metaBytes = await writeFile(
+      this.rootName,
+      songDir,
+      META_FILE,
+      new Blob([JSON.stringify(envelope)])
+    );
 
     const finalEntry: CachedSongEntry = {
       ...provisionalEntry,
@@ -212,7 +274,8 @@ export class SongOpfsCache {
       }
       const meta = await this.readMetaEnvelope(handle as FileSystemDirectoryHandle);
       if (meta) {
-        entries.push(meta.entry);
+        const video = await getFileIfExists(handle as FileSystemDirectoryHandle, VIDEO_FILE);
+        entries.push({ ...meta.entry, totalBytes: meta.entry.totalBytes + (video?.size ?? 0) });
       }
     }
     return entries.sort((a, b) => b.cachedAtMs - a.cachedAtMs);
@@ -243,6 +306,7 @@ export class SongOpfsCache {
       }
       const instBuf = await readBinaryFile(songDir, INST_FILE);
       const vocBuf = await readBinaryFile(songDir, VOC_FILE);
+      const video = await getFileIfExists(songDir, VIDEO_FILE);
       const inst = deinterleaveStereo(new Float32Array(instBuf));
       const voc = deinterleaveStereo(new Float32Array(vocBuf));
 
@@ -255,6 +319,9 @@ export class SongOpfsCache {
         vocalRight: voc.right,
         ...(envelope.lyrics ? { lyrics: envelope.lyrics } : {}),
         ...(envelope.pitchBars ? { pitchBars: envelope.pitchBars } : {}),
+        ...(video && video.size > 0
+          ? { video: video.slice(0, video.size, envelope.entry.metadata.videoType) }
+          : {}),
       };
     } catch {
       return null;

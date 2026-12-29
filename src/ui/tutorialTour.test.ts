@@ -16,15 +16,15 @@ describe('MikroFun 6-Card Spotlight Walkthrough Tutorial (tutorialTour.ts)', () 
     expect(TUTORIAL_STORAGE_KEY).toBe('mikrofun:tutorialSeen:v2');
     expect(TUTORIAL_STEPS).toHaveLength(6);
     expect(TUTORIAL_STEPS.map((s) => s.targetSelector)).toEqual([
-      '[data-testid="youtube-form"]',
+      '[data-testid="upload-control"]',
       '[data-testid="open-lyrics-modal"]',
       '[data-testid="open-cache-modal"]',
-      '[data-testid="capture-hud"]',
+      '[data-testid="import-hud"]',
       '[data-testid="melody-panel"]',
       '[data-testid="mic-toggle-btn"]',
     ]);
     expect(TUTORIAL_STEPS.map((s) => s.badge)).toEqual([
-      'Drop a Link',
+      'Add a Song',
       'Synced Lyrics',
       'Saved Songs',
       'Take Your Time',

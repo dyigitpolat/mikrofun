@@ -1,6 +1,6 @@
 /**
  * Compact modal controllers for:
- *  1. **Choose or Paste Lyrics Modal** — renders up to 5 ranked LRCLIB `Suggested Matches`
+ *  1. **Choose or Paste Lyrics Modal** — title/artist lyrics search, plus up to 5 ranked LRCLIB `Suggested Matches`
  *     (with 2-line preview snippets and 1-click `Use` / `Selected` state) above the manual
  *     `.lrc` / plain-text textarea.
  *  2. **Saved Songs Modal** — lists locally saved songs (`CachedSongEntry[]`)
@@ -18,6 +18,7 @@ export interface StageModalsCallbacks {
   readonly getDurationSec: () => number;
   readonly onApplyLyrics: (track: LyricsTrack) => void;
   readonly onSelectCandidate: (candidate: LyricMatchCandidate) => void;
+  readonly onSearchLyrics: (title: string, artist: string) => Promise<readonly LyricMatchCandidate[]>;
   readonly onPlayCachedSong: (cacheKey: string) => void;
   readonly onDeleteCachedSong: (cacheKey: string) => Promise<void>;
 }
@@ -28,11 +29,16 @@ export class StageModalsController {
   private readonly lyricsTextarea: HTMLTextAreaElement;
   private readonly candidatesSection: HTMLElement;
   private readonly candidatesList: HTMLElement;
+  private readonly searchTitle: HTMLInputElement;
+  private readonly searchArtist: HTMLInputElement;
+  private readonly searchBtn: HTMLButtonElement;
+  private readonly searchStatus: HTMLElement;
   private readonly cacheBackdrop: HTMLElement;
   private readonly cacheList: HTMLElement;
   private readonly callbacks: StageModalsCallbacks;
 
   private currentCandidates: readonly LyricMatchCandidate[] = [];
+  private searchSeq = 0;
 
   public constructor(root: HTMLElement, callbacks: StageModalsCallbacks) {
     this.callbacks = callbacks;
@@ -40,6 +46,10 @@ export class StageModalsController {
     this.lyricsTextarea = requireElement<HTMLTextAreaElement>(root, '[data-testid="lyrics-modal-textarea"]');
     this.candidatesSection = requireElement<HTMLElement>(root, '[data-testid="lyrics-candidates-section"]');
     this.candidatesList = requireElement<HTMLElement>(root, '[data-testid="lyrics-candidates-list"]');
+    this.searchTitle = requireElement<HTMLInputElement>(root, '[data-testid="lyrics-search-title"]');
+    this.searchArtist = requireElement<HTMLInputElement>(root, '[data-testid="lyrics-search-artist"]');
+    this.searchBtn = requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-search-btn"]');
+    this.searchStatus = requireElement<HTMLElement>(root, '[data-testid="lyrics-search-status"]');
     this.cacheBackdrop = requireElement<HTMLElement>(root, '[data-testid="cache-modal"]');
     this.cacheList = requireElement<HTMLElement>(root, '[data-testid="cache-modal-list"]');
 
@@ -50,9 +60,13 @@ export class StageModalsController {
     initialText = '',
     candidates: readonly LyricMatchCandidate[] = [],
     activeLrclibId?: number,
+    song?: { readonly title: string; readonly artist: string } | null,
   ): void {
-    this.currentCandidates = candidates.slice(0, 5);
-    this.renderLyricsCandidates(this.currentCandidates, activeLrclibId);
+    this.searchTitle.value = song?.title ?? '';
+    this.searchArtist.value = song?.artist ?? '';
+    this.searchSeq += 1;
+    this.setSearchState(false);
+    this.showLyricsCandidates(candidates, activeLrclibId);
 
     this.lyricsTextarea.value = initialText;
     this.lyricsBackdrop.classList.remove('hidden');
@@ -61,6 +75,37 @@ export class StageModalsController {
     if (this.currentCandidates.length === 0) {
       this.lyricsTextarea.focus();
     }
+  }
+
+  /** Replace the suggested matches without touching what the user is typing. */
+  public showLyricsCandidates(
+    candidates: readonly LyricMatchCandidate[],
+    activeLrclibId?: number,
+  ): void {
+    this.currentCandidates = candidates.slice(0, 5);
+    this.renderLyricsCandidates(this.currentCandidates, activeLrclibId);
+  }
+
+  private setSearchState(searching: boolean, message = ''): void {
+    this.searchBtn.disabled = searching;
+    this.searchBtn.textContent = searching ? 'Searching…' : 'Search Lyrics';
+    this.searchStatus.textContent = message;
+    this.searchStatus.classList.toggle('hidden', !message);
+  }
+
+  private async searchLyrics(): Promise<void> {
+    const title = this.searchTitle.value.trim();
+    const artist = this.searchArtist.value.trim();
+    if (!title && !artist) return;
+    const seq = ++this.searchSeq;
+    this.setSearchState(true);
+    const found = await this.callbacks.onSearchLyrics(title, artist).catch(() => []);
+    if (seq !== this.searchSeq) return;
+    this.setSearchState(
+      false,
+      found.length > 0 ? '' : 'No lyrics found. Check the spelling, or paste them below.',
+    );
+    this.showLyricsCandidates(found);
   }
 
   private autoSizeLyricsTextarea(): void {
@@ -153,7 +198,7 @@ export class StageModalsController {
     if (entries.length === 0) {
       this.cacheList.innerHTML = `
         <div class="p-5 rounded-xl bg-zinc-900/70 border border-white/10 text-center text-sm text-zinc-400">
-          No saved songs yet. Paste a YouTube link above—once prepared, it's saved here so you can sing it again anytime.
+          No saved songs yet. Upload a song above—once prepared, it's saved here so you can sing it again anytime.
         </div>`;
       return;
     }
@@ -165,7 +210,7 @@ export class StageModalsController {
             <div class="min-w-0">
               <div class="text-sm font-semibold text-zinc-100 truncate">${escapeHtml(entry.metadata.title)}</div>
               <div class="text-xs text-zinc-400 truncate">
-                ${escapeHtml(entry.metadata.artist)} · ${formatTime(entry.durationSec)} · ${formatBytes(entry.totalBytes)}
+                ${entry.metadata.artist ? `${escapeHtml(entry.metadata.artist)} · ` : ''}${formatTime(entry.durationSec)} · ${formatBytes(entry.totalBytes)}
               </div>
               <div class="mt-1 flex items-center gap-1.5">
                 <span class="px-2 py-0.5 rounded-full text-xs font-semibold ${
@@ -232,6 +277,13 @@ export class StageModalsController {
     const applyLyricsBtn = requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-modal-apply"]');
     const closeCacheBtn = requireElement<HTMLButtonElement>(root, '[data-testid="cache-modal-close"]');
 
+    requireElement<HTMLFormElement>(root, '[data-testid="lyrics-search-form"]').addEventListener(
+      'submit',
+      (e) => {
+        e.preventDefault();
+        void this.searchLyrics();
+      },
+    );
     closeLyricsBtn.addEventListener('click', () => this.closeLyricsModal());
     cancelLyricsBtn.addEventListener('click', () => this.closeLyricsModal());
     this.lyricsTextarea.addEventListener('input', () => this.autoSizeLyricsTextarea());

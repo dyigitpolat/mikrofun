@@ -5,24 +5,22 @@
 export {
   YT_PLAYER_STATE,
   YouTubeBackgroundPlayer,
-  fetchYouTubeOEmbed,
   mapYouTubePlayerState,
-  parseYouTubeTimestamp,
-  parseYouTubeUrl,
   shouldSeekVideoForDrift,
 } from './youtube';
-export type {
-  BackgroundPlayerOptions,
-  LoadVideoOptions,
-  YouTubeOEmbedMetadata,
-} from './youtube';
+export type { BackgroundPlayerOptions } from './youtube';
+
+export { LocalVideoBackdrop } from './videoBackdrop';
+export type { VideoBackdrop } from './videoBackdrop';
 
 export {
-  RollingTabCapture,
-  isTabAudioCaptureSupported,
-  openYouTubeCapturePopup,
-} from './tabCapture';
-export type { RollingTabCaptureOptions, TabCaptureMode } from './tabCapture';
+  MAX_SONG_DURATION_SEC,
+  computeFileSongId,
+  decodeSongFile,
+  inspectMediaFile,
+  planSongChunks,
+} from './mediaFile';
+export type { DecodedSong, MediaFileInfo, SongChunkSpan } from './mediaFile';
 
 export {
   OverlapAddStitcher,
@@ -78,9 +76,4 @@ export { SongOpfsCache, buildCacheKey } from './opfsCache';
 export type { CachedSongData, CachedSongSaveInput } from './opfsCache';
 
 export { KaraokePlaybackEngine } from './playbackEngine';
-export type {
-  PlaybackMonitorMode,
-  StreamingModeOptions,
-  TrackAudioBuffers,
-  TrackAudioUrls,
-} from './playbackEngine';
+export type { PlaybackMonitorMode, TrackAudioBuffers, TrackAudioUrls } from './playbackEngine';

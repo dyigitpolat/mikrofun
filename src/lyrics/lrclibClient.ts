@@ -448,7 +448,7 @@ export function checkLyricsDurationMatch(
       deltaSec,
       lyricDurationSec: effectiveLyricDur,
       videoDurationSec,
-      reason: 'These lyrics run past the end of this video — pick another match or paste your own?',
+      reason: 'These lyrics run past the end of this song — pick another match or paste your own?',
     };
   }
 
@@ -458,7 +458,7 @@ export function checkLyricsDurationMatch(
       deltaSec,
       lyricDurationSec: effectiveLyricDur,
       videoDurationSec,
-      reason: `These lyrics are for a ${formatDurationMinutesSeconds(effectiveLyricDur)} version, but this video is ${formatDurationMinutesSeconds(videoDurationSec)} — pick another match or paste your own?`,
+      reason: `These lyrics are for a ${formatDurationMinutesSeconds(effectiveLyricDur)} version, but this song is ${formatDurationMinutesSeconds(videoDurationSec)} — pick another match or paste your own?`,
     };
   }
 

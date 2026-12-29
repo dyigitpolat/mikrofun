@@ -76,20 +76,25 @@ function buildHeaderMarkup(): string {
             <div class="text-base font-extrabold tracking-tight text-white">MikroFun</div>
           </div>
 
-          <form data-testid="youtube-form" class="flex-1 min-w-[220px] flex items-center gap-2">
+          <label
+            data-testid="upload-control"
+            class="group flex-1 min-w-[220px] flex items-center gap-2 cursor-pointer rounded-xl focus-within:ring-2 focus-within:ring-violet-400/70"
+          >
             <input
-              data-testid="youtube-url-input"
-              type="text"
-              placeholder="Paste YouTube URL or video ID…"
-              aria-label="YouTube URL"
-              class="flex-1 min-w-0 px-3 py-1.5 rounded-xl bg-zinc-900/90 border border-white/12 text-xs sm:text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-violet-400/70 transition"
+              data-testid="song-file-input"
+              type="file"
+              accept="audio/*,video/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus,.mp4,.m4v,.mov,.webm,.mkv"
+              aria-label="Upload a song or music video"
+              class="sr-only"
             />
-            <button
-              type="submit"
-              data-testid="start-karaoke-btn"
-              class="shrink-0 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-xs sm:text-sm font-semibold text-white shadow-md shadow-violet-600/25 transition cursor-pointer"
-            >Start</button>
-          </form>
+            <span
+              data-testid="song-file-name"
+              class="flex-1 min-w-0 truncate px-3 py-1.5 rounded-xl bg-zinc-900/90 border border-dashed border-white/20 group-hover:border-violet-400/60 text-xs sm:text-sm text-zinc-400 transition"
+            >Choose a song or music video, or drop it here…</span>
+            <span
+              class="shrink-0 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 group-hover:from-violet-500 group-hover:to-indigo-500 text-xs sm:text-sm font-semibold text-white shadow-md shadow-violet-600/25 transition"
+            >Upload</span>
+          </label>
 
           <div
             data-testid="live-status-pill"
@@ -155,7 +160,7 @@ function buildHeaderMarkup(): string {
                   <div class="flex flex-wrap items-center gap-1.5">
                     <button type="button" data-testid="toggle-melody-btn" aria-pressed="true" title="Show or hide the melody pitch ribbon" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-violet-500/25 border-violet-400/60 text-violet-100 transition cursor-pointer">Melody Ribbon</button>
                     <button type="button" data-testid="toggle-score-btn" aria-pressed="true" title="Show or hide the live score & accuracy ring" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-emerald-500/25 border-emerald-400/60 text-emerald-100 transition cursor-pointer">Score & Ring</button>
-                    <button type="button" data-testid="toggle-video-bg-btn" aria-pressed="true" title="Show or hide the YouTube video and thumbnail background" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-sky-500/25 border-sky-400/60 text-sky-100 transition cursor-pointer">Video Background</button>
+                    <button type="button" data-testid="toggle-video-bg-btn" aria-pressed="true" title="Show or hide the video and cover art background" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-sky-500/25 border-sky-400/60 text-sky-100 transition cursor-pointer">Video Background</button>
                     <button type="button" data-testid="romanization-btn" aria-pressed="false" title="Show Romanization beneath Japanese, Korean & non-Latin lyrics" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium bg-zinc-900/80 border-white/10 text-zinc-300 hover:border-white/25 transition cursor-pointer">Romanization</button>
                   </div>
                   <label class="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-xl bg-zinc-900/80 border border-white/10 text-zinc-200">
@@ -330,10 +335,10 @@ function buildStageMarkup(): string {
         class="absolute inset-0 w-full h-full object-cover opacity-0 blur-2xl scale-110 transition-opacity duration-700 pointer-events-none"
       />
       <div
-        data-testid="yt-backdrop-layer"
-        class="yt-cover-container absolute inset-0 opacity-0 transition-opacity duration-700 pointer-events-none overflow-hidden"
+        data-testid="video-backdrop-layer"
+        class="video-cover-container absolute inset-0 opacity-0 transition-opacity duration-700 pointer-events-none overflow-hidden"
       >
-        <div data-testid="yt-player-mount" class="w-full h-full"></div>
+        <div data-testid="video-backdrop-mount" class="w-full h-full"></div>
       </div>
       <div
         data-testid="stage-scrim"
@@ -364,13 +369,12 @@ function buildStageMarkup(): string {
                 <span data-testid="track-lyrics-pill-label" class="group-hover:hidden">Lyrics</span>
                 <span data-testid="track-lyrics-pill-hover" class="hidden group-hover:inline">Provide Lyrics</span>
               </button>
-              <span data-testid="track-meta-note" class="hidden text-xs text-zinc-400 truncate"></span>
             </div>
             <h1 data-testid="track-title" class="mt-1 text-base sm:text-lg font-bold text-white leading-tight truncate">
               Ready to Sing
             </h1>
             <div class="flex flex-wrap items-center gap-2 mt-0.5">
-              <p data-testid="track-artist" class="text-xs text-zinc-300 truncate">Paste a YouTube link above or open Saved</p>
+              <p data-testid="track-artist" class="text-xs text-zinc-300 truncate">Upload a song above or open Saved</p>
               <button
                 type="button"
                 data-testid="jump-vocals-btn"
@@ -464,15 +468,15 @@ function buildStageMarkup(): string {
           </div>
         </div>
 
-        <!-- Honest 5-Step Capture / Model Loading / Separation / Sync HUD -->
+        <!-- 5-Step Import HUD: Model Loading / Lyrics / File / Separation / Sync -->
         <div
-          data-testid="capture-hud"
+          data-testid="import-hud"
           class="hidden stage-glass-strong rounded-2xl px-4 py-3 border-violet-400/35 max-w-4xl w-full mx-auto space-y-2.5 overflow-hidden"
         >
           <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">
             <div class="flex items-center gap-2 flex-1 min-w-0">
               <svg
-                data-testid="capture-spinner"
+                data-testid="import-spinner"
                 class="hidden w-4 h-4 animate-spin text-amber-300 shrink-0"
                 viewBox="0 0 24 24"
                 fill="none"
@@ -481,49 +485,49 @@ function buildStageMarkup(): string {
                 <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.5" stroke-opacity="0.25"></circle>
                 <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"></path>
               </svg>
-              <span data-testid="capture-dot" class="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse shrink-0"></span>
-              <span data-testid="capture-message" class="text-xs sm:text-sm font-semibold text-zinc-100 leading-snug break-words min-w-0">Preparing pipeline…</span>
+              <span data-testid="import-dot" class="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse shrink-0"></span>
+              <span data-testid="import-message" class="text-xs sm:text-sm font-semibold text-zinc-100 leading-snug break-words min-w-0">Preparing pipeline…</span>
             </div>
           </div>
 
-          <div data-testid="capture-steps" class="flex flex-wrap items-center gap-1.5 text-xs">
-            <span data-testid="capture-step-1" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">1. AI Model</span>
+          <div data-testid="import-steps" class="flex flex-wrap items-center gap-1.5 text-xs">
+            <span data-testid="import-step-1" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">1. AI Model</span>
             <span class="text-zinc-500" aria-hidden="true">›</span>
             <button
               type="button"
-              data-testid="capture-step-2"
+              data-testid="import-step-2"
               data-action="open-lyrics"
               data-step-state="pending"
               aria-label="Provide Lyrics"
               class="group px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 hover:border-violet-300/80 hover:bg-violet-500/35 hover:text-white text-zinc-400 font-medium transition cursor-pointer"
             >
-              <span data-testid="capture-step-2-label" class="group-hover:hidden">2. Lyrics</span>
+              <span data-testid="import-step-2-label" class="group-hover:hidden">2. Lyrics</span>
               <span class="hidden group-hover:inline">Provide Lyrics</span>
             </button>
             <span class="text-zinc-500" aria-hidden="true">›</span>
-            <span data-testid="capture-step-3" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">3. Capture</span>
+            <span data-testid="import-step-3" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">3. Read File</span>
             <span class="text-zinc-500" aria-hidden="true">›</span>
-            <span data-testid="capture-step-4" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">4. Separate</span>
+            <span data-testid="import-step-4" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">4. Separate</span>
             <span class="text-zinc-500" aria-hidden="true">›</span>
-            <span data-testid="capture-step-5" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">5. Sync / Live</span>
+            <span data-testid="import-step-5" data-step-state="pending" class="px-2.5 py-0.5 rounded-full border border-white/10 bg-white/5 text-zinc-400 font-medium">5. Sync</span>
           </div>
 
           <div class="h-1.5 rounded-full bg-white/10 overflow-hidden">
-            <div data-testid="capture-progress-fill" class="h-full rounded-full bg-gradient-to-r from-violet-500 to-sky-400 transition-all duration-200" style="width: 5%"></div>
+            <div data-testid="import-progress-fill" class="h-full rounded-full bg-gradient-to-r from-violet-500 to-sky-400 transition-all duration-200" style="width: 5%"></div>
           </div>
 
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-300">
-            <span data-testid="capture-stats" class="tabular-nums min-w-0 break-words">Captured 0.0s · Separated 0.0s</span>
+            <span data-testid="import-stats" class="tabular-nums min-w-0 break-words">Your file stays on this device</span>
             <div class="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                data-testid="capture-save-btn"
+                data-testid="import-save-btn"
                 disabled
                 aria-disabled="true"
                 title="Available once audio starts processing"
                 class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-emerald-600"
               >Stop & Sing Now</button>
-              <button type="button" data-testid="capture-cancel-btn" class="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-medium transition cursor-pointer">Cancel</button>
+              <button type="button" data-testid="import-cancel-btn" class="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-medium transition cursor-pointer">Cancel</button>
             </div>
           </div>
         </div>
@@ -550,6 +554,11 @@ function buildStageMarkup(): string {
           </section>
         </div>
       </div>
+
+      <div
+        data-testid="drop-overlay"
+        class="hidden fixed inset-3 z-50 pointer-events-none items-center justify-center rounded-3xl border-2 border-dashed border-violet-400/80 bg-zinc-950/80 text-xl font-bold text-white"
+      >Drop your song to start</div>
 
       <div data-testid="toast-container" class="pointer-events-none fixed top-16 left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 items-center"></div>
     </main>
@@ -598,6 +607,13 @@ function buildModalsMarkup(): string {
           <h2 class="text-base font-bold text-white">Choose or Paste Lyrics</h2>
           <button type="button" data-testid="lyrics-modal-close" class="px-2 py-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 text-xs cursor-pointer">✕</button>
         </div>
+
+        <form data-testid="lyrics-search-form" class="flex flex-wrap items-center gap-2 shrink-0">
+          <input data-testid="lyrics-search-title" type="text" placeholder="Song title" aria-label="Song title" class="flex-1 min-w-[130px] px-3 py-2 rounded-xl bg-zinc-950/90 border border-white/15 text-xs sm:text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-violet-400" />
+          <input data-testid="lyrics-search-artist" type="text" placeholder="Artist" aria-label="Artist" class="flex-1 min-w-[130px] px-3 py-2 rounded-xl bg-zinc-950/90 border border-white/15 text-xs sm:text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-violet-400" />
+          <button type="submit" data-testid="lyrics-search-btn" class="px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-xs font-semibold text-zinc-100 transition cursor-pointer disabled:opacity-50 disabled:cursor-wait">Search Lyrics</button>
+          <p data-testid="lyrics-search-status" role="status" class="hidden w-full text-xs text-amber-200"></p>
+        </form>
 
         <div data-testid="lyrics-candidates-section" class="hidden space-y-2 shrink-0">
           <div class="text-xs font-bold uppercase tracking-wider text-zinc-400">Suggested Matches</div>

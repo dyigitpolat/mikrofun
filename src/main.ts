@@ -1,5 +1,5 @@
 /**
- * Application entrypoint for the Pure-Browser YouTube Karaoke Stage.
+ * Application entrypoint for the Pure-Browser Karaoke Stage.
  */
 
 import './styles/app.css';

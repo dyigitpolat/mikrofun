@@ -16,18 +16,16 @@ import {
   ROFORMER_FEATURES,
   ROFORMER_MASK_ELEMENTS,
   ROFORMER_SAMPLE_RATE,
-  RollingTabCapture,
   SongOpfsCache,
   YT_PLAYER_STATE,
   buildCacheKey,
+  computeFileSongId,
   createCrossfadeWindow,
   downsampleStereoTo16kMono,
-  fetchYouTubeOEmbed,
   mapYouTubePlayerState,
   mdxStftForward,
   mdxStftInverse,
-  parseYouTubeTimestamp,
-  parseYouTubeUrl,
+  planSongChunks,
   resampleStereo,
   roformerApplyComplexMaskAndIstft,
   roformerStftForward,
@@ -37,71 +35,7 @@ import {
 } from './index';
 import type { SeparationWorkerRequest, SeparationWorkerResponse } from './index';
 
-describe('youtube.ts — URL parsing, oEmbed, and drift sync', () => {
-  it('parses watch, short, embed, music, youtu.be, and raw 11-char IDs', () => {
-    expect(parseYouTubeUrl('https://www.youtube.com/watch?v=5qChxU4BHVE')).toEqual({
-      videoId: '5qChxU4BHVE',
-      url: 'https://www.youtube.com/watch?v=5qChxU4BHVE',
-    });
-
-    expect(parseYouTubeUrl('https://youtu.be/5qChxU4BHVE?t=1m35s')).toEqual({
-      videoId: '5qChxU4BHVE',
-      url: 'https://www.youtube.com/watch?v=5qChxU4BHVE',
-      startSeconds: 95,
-    });
-
-    expect(parseYouTubeUrl('https://music.youtube.com/watch?v=YQHsXMglC9A&t=75')).toEqual({
-      videoId: 'YQHsXMglC9A',
-      url: 'https://www.youtube.com/watch?v=YQHsXMglC9A',
-      startSeconds: 75,
-    });
-
-    expect(parseYouTubeUrl('https://www.youtube.com/shorts/abcDEF_12-3')).toEqual({
-      videoId: 'abcDEF_12-3',
-      url: 'https://www.youtube.com/watch?v=abcDEF_12-3',
-    });
-
-    expect(parseYouTubeUrl('https://www.youtube.com/embed/abcDEF_12-3?start=42')).toEqual({
-      videoId: 'abcDEF_12-3',
-      url: 'https://www.youtube.com/watch?v=abcDEF_12-3',
-      startSeconds: 42,
-    });
-
-    expect(parseYouTubeUrl('4NRXx6U8ABQ')).toEqual({
-      videoId: '4NRXx6U8ABQ',
-      url: 'https://www.youtube.com/watch?v=4NRXx6U8ABQ',
-    });
-  });
-
-  it('rejects non-YouTube URLs and malformed IDs', () => {
-    expect(parseYouTubeUrl('')).toBeNull();
-    expect(parseYouTubeUrl('https://vimeo.com/123456789')).toBeNull();
-    expect(parseYouTubeUrl('https://www.youtube.com/watch?v=short')).toBeNull();
-    expect(parseYouTubeTimestamp('not-a-time')).toBeUndefined();
-  });
-
-  it('parses oEmbed JSON via injected fetch and handles HTTP failures gracefully', async () => {
-    const okFetch = (async () =>
-      ({
-        ok: true,
-        json: async () => ({
-          title: 'Altın Gün - Goca Dünya',
-          author_name: 'Altın Gün - Topic',
-          thumbnail_url: 'https://i.ytimg.com/vi/5qChxU4BHVE/hqdefault.jpg',
-        }),
-      }) as Response) as typeof fetch;
-
-    const meta = await fetchYouTubeOEmbed('5qChxU4BHVE', okFetch);
-    expect(meta).toEqual({
-      title: 'Altın Gün - Goca Dünya',
-      authorName: 'Altın Gün - Topic',
-      thumbnailUrl: 'https://i.ytimg.com/vi/5qChxU4BHVE/hqdefault.jpg',
-    });
-
-    const failFetch = (async () => ({ ok: false }) as Response) as typeof fetch;
-    expect(await fetchYouTubeOEmbed('5qChxU4BHVE', failFetch)).toBeNull();
-  });
-
+describe('youtube.ts — saved-song backdrop status and drift sync', () => {
   it('enforces the 150 ms drift-sync deadband cleanly', () => {
     expect(shouldSeekVideoForDrift(10.0, 10.0)).toBe(false);
     expect(shouldSeekVideoForDrift(10.0, 10.14)).toBe(false);
@@ -111,7 +45,7 @@ describe('youtube.ts — URL parsing, oEmbed, and drift sync', () => {
     expect(shouldSeekVideoForDrift(Number.NaN, 10.0)).toBe(false);
   });
 
-  it('maps raw YouTube IFrame API numeric state codes to typed YouTubePlaybackStatus values', () => {
+  it('maps raw YouTube IFrame API numeric state codes to typed VideoPlaybackStatus values', () => {
     expect(mapYouTubePlayerState(YT_PLAYER_STATE.UNSTARTED)).toBe('loading');
     expect(mapYouTubePlayerState(YT_PLAYER_STATE.ENDED)).toBe('ended');
     expect(mapYouTubePlayerState(YT_PLAYER_STATE.PLAYING)).toBe('playing');
@@ -231,7 +165,7 @@ describe('overlapAdd.ts — COLA Hann stitching & 16 kHz mono downsampling', () 
   });
 });
 
-describe('separator.ts & tabCapture.ts — DSP chunk contract and rolling 8s/1.5s framing', () => {
+describe('separator.ts — DSP chunk contract and worker protocol', () => {
   it('separates centered vocal from anti-phase stereo backing with exact reconstruction', async () => {
     const sr = 44100;
     const n = 4410; // 0.1 s
@@ -287,28 +221,6 @@ describe('separator.ts & tabCapture.ts — DSP chunk contract and rolling 8s/1.5
     expect(out.index).toBe(0);
     await sep.dispose();
     expect(sep.getStatus().initialized).toBe(false);
-  });
-
-  it('emits 8.0 s overlapping chunks with exact 6.5 s hop in RollingTabCapture', () => {
-    const sr = 1000;
-    const emitted: AudioChunk[] = [];
-    const capture = new RollingTabCapture({
-      chunkDurationSec: 8.0,
-      overlapSec: 1.5,
-      onChunk: (chunk) => emitted.push(chunk),
-    });
-
-    // Feed 21 seconds of stereo audio in 1-second blocks -> expects 3 chunks at 0s, 6.5s, 13.0s
-    for (let sec = 0; sec < 21; sec++) {
-      capture.pushPcm(new Float32Array(sr), new Float32Array(sr), sr);
-    }
-
-    expect(emitted.length).toBe(3);
-    expect(emitted[0]?.startSec).toBeCloseTo(0.0, 5);
-    expect(emitted[1]?.startSec).toBeCloseTo(6.5, 5);
-    expect(emitted[2]?.startSec).toBeCloseTo(13.0, 5);
-    expect(emitted[0]?.durationSec).toBeCloseTo(8.0, 5);
-    expect(capture.getState().capturedDurationSec).toBeCloseTo(21.0, 5);
   });
 
   it('emits uniform ready progress in inline DSP mode when onProgress is provided', async () => {
@@ -454,117 +366,61 @@ describe('separator.ts & tabCapture.ts — DSP chunk contract and rolling 8s/1.5
       }
     }
   });
+});
 
-  it('ignores incoming PCM while paused via startPaused / setPaused(true) and restores status on resume', () => {
-    const sr = 1000;
-    const emitted: AudioChunk[] = [];
-    const statuses: string[] = [];
-    const capture = new RollingTabCapture({
-      captureMode: 'current-tab',
-      startPaused: true,
-      chunkDurationSec: 8.0,
-      overlapSec: 1.5,
-      onChunk: (chunk) => emitted.push(chunk),
-      onStateChange: (state) => statuses.push(state.status),
-    });
+describe('mediaFile.ts — song IDs and separation windows', () => {
+  it('derives the same ID from the same bytes and a different ID when any sampled part changes', async () => {
+    const bytes = new Uint8Array(5 * 1024 * 1024).map((_, i) => (i * 31) % 251);
+    const id = await computeFileSongId(new Blob([bytes]));
+    expect(id).toMatch(/^file-[0-9a-f]{32}$/);
+    expect(await computeFileSongId(new Blob([bytes]))).toBe(id);
 
-    expect(capture.isPaused()).toBe(true);
-
-    // Dead-air PCM arriving before YouTube starts playing must be ignored completely.
-    const deadAir = new Float32Array(sr * 5).fill(0.99);
-    capture.pushPcm(deadAir, deadAir, sr);
-    expect(capture.getState().capturedDurationSec).toBe(0);
-    expect(emitted).toHaveLength(0);
-
-    // Transition to paused explicitly, then resume into buffering-initial.
-    capture.setPaused(true);
-    expect(capture.getState().status).toBe('paused');
-    capture.setPaused(false);
-    expect(capture.isPaused()).toBe(false);
-    expect(capture.getState().status).toBe('buffering-initial');
-
-    // Push 4 s of active audio (amplitude 0.25)
-    const partA = new Float32Array(sr * 4).fill(0.25);
-    capture.pushPcm(partA, partA, sr);
-    expect(capture.getState().capturedDurationSec).toBeCloseTo(4.0, 5);
-    expect(emitted).toHaveLength(0);
-
-    // Pause (e.g. YouTube buffering): 10 s of PCM while paused must NOT advance timeline or emit chunks.
-    capture.setPaused(true);
-    expect(capture.getState().status).toBe('paused');
-    const ignoredDuringBuffer = new Float32Array(sr * 10).fill(-0.75);
-    capture.pushPcm(ignoredDuringBuffer, ignoredDuringBuffer, sr);
-    expect(capture.getState().capturedDurationSec).toBeCloseTo(4.0, 5);
-    expect(emitted).toHaveLength(0);
-
-    // Resume and push 4 s more (amplitude 0.50) -> completes exact 8.0 s chunk with zero gap!
-    capture.setPaused(false);
-    expect(capture.getState().status).toBe('buffering-initial');
-    const partB = new Float32Array(sr * 4).fill(0.5);
-    capture.pushPcm(partB, partB, sr);
-
-    expect(capture.getState().capturedDurationSec).toBeCloseTo(8.0, 5);
-    expect(emitted).toHaveLength(1);
-    expect(emitted[0]?.startSec).toBeCloseTo(0.0, 5);
-    expect(emitted[0]?.durationSec).toBeCloseTo(8.0, 5);
-    expect(emitted[0]?.left[3999]).toBeCloseTo(0.25, 5);
-    expect(emitted[0]?.left[4000]).toBeCloseTo(0.5, 5);
-
-    // Verify pausing after streaming restores 'streaming' on resume.
-    capture.updateSeparationProgress(8.0, 8.0, 0);
-    expect(capture.getState().status).toBe('streaming');
-    capture.setPaused(true);
-    expect(capture.getState().status).toBe('paused');
-    capture.setPaused(false);
-    expect(capture.getState().status).toBe('streaming');
-    expect(statuses).toContain('paused');
-    expect(statuses).toContain('streaming');
+    for (const offset of [0, Math.floor(bytes.length / 2), bytes.length - 1]) {
+      const changed = bytes.slice();
+      changed[offset] = (changed[offset] ?? 0) ^ 0xff;
+      expect(await computeFileSongId(new Blob([changed]))).not.toBe(id);
+    }
+    expect(await computeFileSongId(new Blob([bytes, new Uint8Array(1)]))).not.toBe(id);
+    expect(await computeFileSongId(new Blob([new Uint8Array(3)]))).toMatch(/^file-/);
   });
 
-  it('flushes remaining buffered song tail (>= 0.5 s) cleanly via flushFinalChunk()', () => {
+  it('stitches back to the original at every length, with no fade at the start or end', () => {
     const sr = 1000;
-    const emitted: AudioChunk[] = [];
-    const capture = new RollingTabCapture({
-      chunkDurationSec: 8.0,
-      overlapSec: 1.5,
-      onChunk: (chunk) => emitted.push(chunk),
-    });
-
-    // Sub-threshold (< 0.5 s) buffer does not emit a stub chunk.
-    capture.pushPcm(new Float32Array(300), new Float32Array(300), sr);
-    capture.flushFinalChunk();
-    expect(emitted).toHaveLength(0);
-
-    // Push up to 10.0 s total -> Chunk 0 emitted [0..8.0 s), 3.5 s buffered [6.5..10.0 s) (2.0 s new tail).
-    capture.pushPcm(new Float32Array(9700).fill(0.2), new Float32Array(9700).fill(0.2), sr);
-    expect(emitted).toHaveLength(1);
-    expect(emitted[0]?.startSec).toBeCloseTo(0.0, 5);
-    expect(emitted[0]?.durationSec).toBeCloseTo(8.0, 5);
-
-    // Even if capture was paused when YouTube reported 'ended', flushFinalChunk() still emits the tail.
-    capture.setPaused(true);
-    capture.flushFinalChunk();
-    expect(emitted).toHaveLength(2);
-    expect(emitted[1]?.index).toBe(1);
-    expect(emitted[1]?.startSec).toBeCloseTo(6.5, 5);
-    expect(emitted[1]?.durationSec).toBeCloseTo(3.5, 5);
-    expect(emitted[1]?.left.length).toBe(3500);
-
-    // Calling flushFinalChunk() a second time is an idempotent no-op.
-    capture.flushFinalChunk();
-    expect(emitted).toHaveLength(2);
-
-    // Exact boundary case: 8.0 s captured (only the 1.5 s overlap tail remains, 0.0 s new audio) -> no duplicate flush.
-    const exactEmitted: AudioChunk[] = [];
-    const exactCapture = new RollingTabCapture({
-      chunkDurationSec: 8.0,
-      overlapSec: 1.5,
-      onChunk: (chunk) => exactEmitted.push(chunk),
-    });
-    exactCapture.pushPcm(new Float32Array(8000), new Float32Array(8000), sr);
-    expect(exactEmitted).toHaveLength(1);
-    exactCapture.flushFinalChunk();
-    expect(exactEmitted).toHaveLength(1);
+    const windowSamples = 8 * sr;
+    const overlapSamples = 1.5 * sr;
+    const hop = windowSamples - overlapSamples;
+    // Lengths on both sides of each boundary, where a short tail could break the crossfade.
+    for (const total of [1, 400, windowSamples, windowSamples + 1, windowSamples + overlapSamples,
+      windowSamples + overlapSamples + 1, windowSamples + hop, 21_000, 60_123]) {
+      const mix = Float32Array.from({ length: total }, (_, i) => 0.5 + 0.4 * Math.sin(i / 7));
+      const stitcher = new OverlapAddStitcher(sr, 1.5, 1);
+      const spans = planSongChunks(total, windowSamples, overlapSamples);
+      expect(spans.filter((span) => span.isLast)).toHaveLength(1);
+      for (const [index, span] of spans.entries()) {
+        const part = mix.slice(span.start, span.end);
+        stitcher.appendChunk(
+          {
+            index,
+            startSec: span.start / sr,
+            durationSec: part.length / sr,
+            sampleRate: sr,
+            instrumentalLeft: part,
+            instrumentalRight: part,
+            vocalLeft: part,
+            vocalRight: part,
+            vocalMono16k: new Float32Array(0),
+            modelId: 'dsp-midside',
+            inferenceMs: 0,
+          },
+          span.isLast,
+        );
+      }
+      expect(stitcher.getStitchedLength()).toBe(total);
+      const out = stitcher.sliceRange(0, total).instrumentalLeft;
+      const worst = out.reduce((max, v, i) => Math.max(max, Math.abs(v - (mix[i] ?? 0))), 0);
+      expect(worst, `total=${total}`).toBeLessThan(1e-5);
+    }
+    expect(planSongChunks(0, windowSamples, overlapSamples)).toEqual([]);
   });
 });
 

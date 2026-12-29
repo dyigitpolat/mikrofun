@@ -3,12 +3,12 @@
  */
 
 import type { SessionScoreState } from '../types/karaoke';
-import type { CaptureFlowSnapshot } from './captureFlow';
+import type { ImportSnapshot } from './importFlow';
 import { formatSignedMs, rankBadgeClasses, requireElement } from './formatters';
 import { buildFullStageMarkup } from './stageTemplate';
 import {
   computeSessionAccuracyPercent,
-  deriveCaptureHudViewModel,
+  deriveImportHudViewModel,
   type LiveStatusPillState,
   type LiveStatusTone,
   type PitchCueState,
@@ -18,8 +18,9 @@ const ACCURACY_RING_CIRCUMFERENCE = 138.23;
 
 /** Strongly-typed handles to every interactive control and readout on the stage. */
 export interface StageDomRefs {
-  readonly youtubeForm: HTMLFormElement;
-  readonly youtubeInput: HTMLInputElement;
+  readonly songFileInput: HTMLInputElement;
+  readonly songFileNameEl: HTMLElement;
+  readonly dropOverlay: HTMLElement;
   readonly openLyricsBtn: HTMLButtonElement;
   readonly trackLyricsPillLabel: HTMLElement;
   readonly trackLyricsPillHover: HTMLElement;
@@ -33,15 +34,14 @@ export interface StageDomRefs {
   readonly liveStatusDot: HTMLElement;
   readonly liveStatusText: HTMLElement;
 
-  readonly ytBackdropLayer: HTMLElement;
-  readonly ytPlayerMount: HTMLElement;
+  readonly videoBackdropLayer: HTMLElement;
+  readonly videoBackdropMount: HTMLElement;
   readonly scrimLayer: HTMLElement;
   readonly ambientThumbnail: HTMLImageElement;
 
   readonly trackTitleEl: HTMLElement;
   readonly trackArtistEl: HTMLElement;
   readonly trackSourceBadge: HTMLElement;
-  readonly trackMetaNote: HTMLElement;
   readonly jumpVocalsBtn: HTMLButtonElement;
 
   readonly scoreHud: HTMLElement;
@@ -60,17 +60,17 @@ export interface StageDomRefs {
   readonly lyricsPromptChooseBtn: HTMLButtonElement;
   readonly lyricsPromptKeepBtn: HTMLButtonElement;
 
-  readonly captureHud: HTMLElement;
-  readonly captureSpinner: SVGSVGElement;
-  readonly captureDot: HTMLElement;
-  readonly captureMessageEl: HTMLElement;
-  readonly captureStepEls: readonly HTMLElement[];
-  readonly captureStep2Btn: HTMLButtonElement;
-  readonly captureStep2Label: HTMLElement;
-  readonly captureProgressFill: HTMLElement;
-  readonly captureStatsEl: HTMLElement;
-  readonly captureSaveBtn: HTMLButtonElement;
-  readonly captureCancelBtn: HTMLButtonElement;
+  readonly importHud: HTMLElement;
+  readonly importSpinner: SVGSVGElement;
+  readonly importDot: HTMLElement;
+  readonly importMessageEl: HTMLElement;
+  readonly importStepEls: readonly HTMLElement[];
+  readonly importStep2Btn: HTMLButtonElement;
+  readonly importStep2Label: HTMLElement;
+  readonly importProgressFill: HTMLElement;
+  readonly importStatsEl: HTMLElement;
+  readonly importSaveBtn: HTMLButtonElement;
+  readonly importCancelBtn: HTMLButtonElement;
 
   readonly melodyPanel: HTMLElement;
   readonly pitchCanvas: HTMLCanvasElement;
@@ -127,11 +127,12 @@ export interface StageDomRefs {
 /** Mount the dark-cinema stage markup inside `root` and resolve typed element references. */
 export function mountStageView(root: HTMLElement): StageDomRefs {
   root.innerHTML = buildFullStageMarkup();
-  const captureStep2Btn = requireElement<HTMLButtonElement>(root, '[data-testid="capture-step-2"]');
+  const importStep2Btn = requireElement<HTMLButtonElement>(root, '[data-testid="import-step-2"]');
 
   return {
-    youtubeForm: requireElement<HTMLFormElement>(root, '[data-testid="youtube-form"]'),
-    youtubeInput: requireElement<HTMLInputElement>(root, '[data-testid="youtube-url-input"]'),
+    songFileInput: requireElement<HTMLInputElement>(root, '[data-testid="song-file-input"]'),
+    songFileNameEl: requireElement<HTMLElement>(root, '[data-testid="song-file-name"]'),
+    dropOverlay: requireElement<HTMLElement>(root, '[data-testid="drop-overlay"]'),
     openLyricsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="open-lyrics-modal"]'),
     trackLyricsPillLabel: requireElement<HTMLElement>(root, '[data-testid="track-lyrics-pill-label"]'),
     trackLyricsPillHover: requireElement<HTMLElement>(root, '[data-testid="track-lyrics-pill-hover"]'),
@@ -145,15 +146,14 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     liveStatusDot: requireElement<HTMLElement>(root, '[data-testid="live-status-dot"]'),
     liveStatusText: requireElement<HTMLElement>(root, '[data-testid="live-status-text"]'),
 
-    ytBackdropLayer: requireElement<HTMLElement>(root, '[data-testid="yt-backdrop-layer"]'),
-    ytPlayerMount: requireElement<HTMLElement>(root, '[data-testid="yt-player-mount"]'),
+    videoBackdropLayer: requireElement<HTMLElement>(root, '[data-testid="video-backdrop-layer"]'),
+    videoBackdropMount: requireElement<HTMLElement>(root, '[data-testid="video-backdrop-mount"]'),
     scrimLayer: requireElement<HTMLElement>(root, '[data-testid="stage-scrim"]'),
     ambientThumbnail: requireElement<HTMLImageElement>(root, '[data-testid="ambient-thumbnail"]'),
 
     trackTitleEl: requireElement<HTMLElement>(root, '[data-testid="track-title"]'),
     trackArtistEl: requireElement<HTMLElement>(root, '[data-testid="track-artist"]'),
     trackSourceBadge: requireElement<HTMLElement>(root, '[data-testid="track-source-badge"]'),
-    trackMetaNote: requireElement<HTMLElement>(root, '[data-testid="track-meta-note"]'),
     jumpVocalsBtn: requireElement<HTMLButtonElement>(root, '[data-testid="jump-vocals-btn"]'),
 
     scoreHud: requireElement<HTMLElement>(root, '[data-testid="score-hud"]'),
@@ -172,23 +172,23 @@ export function mountStageView(root: HTMLElement): StageDomRefs {
     lyricsPromptChooseBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-choose"]'),
     lyricsPromptKeepBtn: requireElement<HTMLButtonElement>(root, '[data-testid="lyrics-prompt-keep"]'),
 
-    captureHud: requireElement<HTMLElement>(root, '[data-testid="capture-hud"]'),
-    captureSpinner: requireElement<SVGSVGElement>(root, '[data-testid="capture-spinner"]'),
-    captureDot: requireElement<HTMLElement>(root, '[data-testid="capture-dot"]'),
-    captureMessageEl: requireElement<HTMLElement>(root, '[data-testid="capture-message"]'),
-    captureStepEls: [
-      requireElement<HTMLElement>(root, '[data-testid="capture-step-1"]'),
-      captureStep2Btn,
-      requireElement<HTMLElement>(root, '[data-testid="capture-step-3"]'),
-      requireElement<HTMLElement>(root, '[data-testid="capture-step-4"]'),
-      requireElement<HTMLElement>(root, '[data-testid="capture-step-5"]'),
+    importHud: requireElement<HTMLElement>(root, '[data-testid="import-hud"]'),
+    importSpinner: requireElement<SVGSVGElement>(root, '[data-testid="import-spinner"]'),
+    importDot: requireElement<HTMLElement>(root, '[data-testid="import-dot"]'),
+    importMessageEl: requireElement<HTMLElement>(root, '[data-testid="import-message"]'),
+    importStepEls: [
+      requireElement<HTMLElement>(root, '[data-testid="import-step-1"]'),
+      importStep2Btn,
+      requireElement<HTMLElement>(root, '[data-testid="import-step-3"]'),
+      requireElement<HTMLElement>(root, '[data-testid="import-step-4"]'),
+      requireElement<HTMLElement>(root, '[data-testid="import-step-5"]'),
     ],
-    captureStep2Btn,
-    captureStep2Label: requireElement<HTMLElement>(root, '[data-testid="capture-step-2-label"]'),
-    captureProgressFill: requireElement<HTMLElement>(root, '[data-testid="capture-progress-fill"]'),
-    captureStatsEl: requireElement<HTMLElement>(root, '[data-testid="capture-stats"]'),
-    captureSaveBtn: requireElement<HTMLButtonElement>(root, '[data-testid="capture-save-btn"]'),
-    captureCancelBtn: requireElement<HTMLButtonElement>(root, '[data-testid="capture-cancel-btn"]'),
+    importStep2Btn,
+    importStep2Label: requireElement<HTMLElement>(root, '[data-testid="import-step-2-label"]'),
+    importProgressFill: requireElement<HTMLElement>(root, '[data-testid="import-progress-fill"]'),
+    importStatsEl: requireElement<HTMLElement>(root, '[data-testid="import-stats"]'),
+    importSaveBtn: requireElement<HTMLButtonElement>(root, '[data-testid="import-save-btn"]'),
+    importCancelBtn: requireElement<HTMLButtonElement>(root, '[data-testid="import-cancel-btn"]'),
 
     melodyPanel: requireElement<HTMLElement>(root, '[data-testid="melody-panel"]'),
     pitchCanvas: requireElement<HTMLCanvasElement>(root, '[data-testid="pitch-canvas"]'),
@@ -366,29 +366,29 @@ export function updatePitchCueBadge(refs: StageDomRefs, cue: PitchCueState): voi
   refs.pitchCueBadge.textContent = cue.label;
 }
 
-/** Update the 5-step rolling tab-capture & model-loading HUD banner. */
-export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot): void {
-  const vm = deriveCaptureHudViewModel(snap);
+/** Update the 5-step import & model-loading HUD banner. */
+export function updateImportHud(refs: StageDomRefs, snap: ImportSnapshot): void {
+  const vm = deriveImportHudViewModel(snap);
   if (!vm.visible) {
-    refs.captureHud.classList.add('hidden');
+    refs.importHud.classList.add('hidden');
     return;
   }
 
-  refs.captureHud.classList.remove('hidden');
-  refs.captureMessageEl.textContent = vm.message;
-  refs.captureStatsEl.textContent = vm.statsText;
+  refs.importHud.classList.remove('hidden');
+  refs.importMessageEl.textContent = vm.message;
+  refs.importStatsEl.textContent = vm.statsText;
 
   const toneStyles = pillToneClasses(vm.indicatorTone);
   if (vm.spinning) {
-    refs.captureSpinner.setAttribute('class', `w-4 h-4 animate-spin shrink-0 ${toneStyles.spinner}`);
-    refs.captureDot.className = 'hidden';
+    refs.importSpinner.setAttribute('class', `w-4 h-4 animate-spin shrink-0 ${toneStyles.spinner}`);
+    refs.importDot.className = 'hidden';
   } else {
-    refs.captureSpinner.setAttribute('class', 'hidden');
-    refs.captureDot.className = `w-2.5 h-2.5 rounded-full shrink-0 ${toneStyles.dot} ${vm.indicatorPulse ? 'animate-pulse' : ''}`;
+    refs.importSpinner.setAttribute('class', 'hidden');
+    refs.importDot.className = `w-2.5 h-2.5 rounded-full shrink-0 ${toneStyles.dot} ${vm.indicatorPulse ? 'animate-pulse' : ''}`;
   }
 
-  refs.captureProgressFill.style.width = `${vm.progressPercent}%`;
-  refs.captureProgressFill.className = vm.indeterminate
+  refs.importProgressFill.style.width = `${vm.progressPercent}%`;
+  refs.importProgressFill.className = vm.indeterminate
     ? 'h-full rounded-full progress-indeterminate transition-all duration-200'
     : vm.indicatorTone === 'rose'
       ? 'h-full rounded-full bg-rose-500 transition-all duration-200'
@@ -396,7 +396,7 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
 
   for (let i = 0; i < vm.steps.length; i++) {
     const stepVm = vm.steps[i];
-    const stepEl = refs.captureStepEls[i];
+    const stepEl = refs.importStepEls[i];
     if (!stepVm || !stepEl) continue;
 
     stepEl.dataset['stepState'] = stepVm.state;
@@ -404,7 +404,7 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
 
     if (stepVm.step === 2) {
       // Preserve the hover-swap span ("Provide Lyrics") inside the interactive 2. Lyrics button
-      refs.captureStep2Label.textContent = labelText;
+      refs.importStep2Label.textContent = labelText;
       const interactiveBase =
         'group px-2.5 py-0.5 rounded-full border transition cursor-pointer hover:border-violet-300/80 hover:bg-violet-500/35 hover:text-white';
       if (stepVm.state === 'done') {
@@ -432,12 +432,12 @@ export function updateCaptureHud(refs: StageDomRefs, snap: CaptureFlowSnapshot):
     }
   }
 
-  refs.captureSaveBtn.classList.toggle('hidden', !vm.showStopAndSing);
-  refs.captureSaveBtn.disabled = !vm.canStopAndSing;
-  refs.captureSaveBtn.setAttribute('aria-disabled', vm.canStopAndSing ? 'false' : 'true');
-  refs.captureSaveBtn.title = vm.canStopAndSing
-    ? 'Stop recording and start singing now'
-    : 'Available once audio starts processing';
+  refs.importSaveBtn.classList.toggle('hidden', !vm.showStopAndSing);
+  refs.importSaveBtn.disabled = !vm.canStopAndSing;
+  refs.importSaveBtn.setAttribute('aria-disabled', vm.canStopAndSing ? 'false' : 'true');
+  refs.importSaveBtn.title = vm.canStopAndSing
+    ? 'Stop here and sing the part that is ready'
+    : 'Available once some of the song is ready';
 }
 
 /** Apply active/idle visual styling and ARIA pressed state to a studio pill toggle. */

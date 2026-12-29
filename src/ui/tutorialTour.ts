@@ -44,11 +44,11 @@ export interface TutorialLayoutResult {
 /** Ordered 6-step spotlight walkthrough featuring classic lyric nods (zero dev jargon). */
 export const TUTORIAL_STEPS: readonly TutorialStep[] = [
   {
-    id: 'drop-a-link',
-    targetSelector: '[data-testid="youtube-form"]',
-    badge: 'Drop a Link',
+    id: 'add-a-song',
+    targetSelector: '[data-testid="upload-control"]',
+    badge: 'Add a Song',
     title: "Tonight's gonna be a good night",
-    body: 'Paste any YouTube music video link here and hit Start to kick off your set. When Chrome asks, pick "This Tab" so MikroFun can listen cleanly inside the window — no uploads, no accounts.',
+    body: 'Pick any song or music video from your device, or drop it anywhere on the page, to kick off your set. It works in any modern browser, and your file never leaves your device — no accounts needed.',
   },
   {
     id: 'synced-lyrics',
@@ -66,7 +66,7 @@ export const TUTORIAL_STEPS: readonly TutorialStep[] = [
   },
   {
     id: 'take-your-time',
-    targetSelector: '[data-testid="capture-hud"]',
+    targetSelector: '[data-testid="import-hud"]',
     badge: 'Take Your Time',
     title: "And I think it's gonna be a long, long time",
     body: 'Vocal removal runs right in your browser, so preparing a track takes a little while and your laptop fans might go brrr. Grab a drink, take your time, and watch your song come together right here.',
@@ -416,7 +416,7 @@ export class TutorialTourController {
       dot.setAttribute('aria-current', active ? 'step' : 'false');
     }
 
-    // Notify host BEFORE measuring getBoundingClientRect so dynamic targets (e.g. capture-hud preview) are visible
+    // Notify host BEFORE measuring getBoundingClientRect so dynamic targets (e.g. import-hud preview) are visible
     this.onStepChange?.(step);
     this.positionCurrentStep();
   }

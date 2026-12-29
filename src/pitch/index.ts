@@ -24,6 +24,7 @@ export {
   LiveMicTracker,
   WORKLET_ANALYSIS_LATENCY_SEC,
   computeTotalLatencySec,
+  readDeviceLatency,
   detectBluetoothMicWarning,
   type LiveMicTrackerOptions,
 } from './micTracker';

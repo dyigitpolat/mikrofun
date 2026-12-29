@@ -1,6 +1,6 @@
 /**
- * Unit tests for MikroFun's 5-step capture/model status HUD
- * (`1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Separate -> 5. Sync / Live`),
+ * Unit tests for MikroFun's 5-step import status HUD
+ * (`1. AI Model -> 2. Lyrics -> 3. Read File -> 4. Separate -> 5. Sync`),
  * always-visible Live Status Pill (with spinning & Ready to Sing states),
  * jargon-free consumer labels, circular accuracy/pitch cues, and Apple Music Sing
  * 60 fps word fill math.
@@ -25,26 +25,21 @@ import { shouldConnectTrailPoints } from './pitchCanvasDraw';
 import { buildStageScrimBackground } from './stageTemplate';
 import { formatSignedSecText } from './stageView';
 import {
-  buildPipelineSteps,
   computeSessionAccuracyPercent,
-  deriveCaptureHudViewModel,
+  deriveImportHudViewModel,
   deriveLiveStatusPill,
   derivePitchCue,
   formatModelLoadStats,
-  resolveCaptureStageStep,
-  type CaptureStatusViewInput,
+  resolveImportStageStep,
+  type ImportStatusViewInput,
 } from './statusFormatter';
 
-function makeSnapshot(overrides: Partial<CaptureStatusViewInput> = {}): CaptureStatusViewInput {
+function makeSnapshot(overrides: Partial<ImportStatusViewInput> = {}): ImportStatusViewInput {
   return {
     active: true,
-    status: 'buffering-initial',
+    status: 'separating',
     message: '',
-    capturedSec: 6.4,
     separatedSec: 0,
-    bufferAheadSec: 0,
-    targetInitialBufferSec: 10.0,
-    pendingChunks: 0,
     modelId: 'mdx-voc-ft-webgpu',
     isPreviewDsp: false,
     ...overrides,
@@ -64,7 +59,7 @@ describe('Model loading progress display (downloading, compiling, ready)', () =>
 
     expect(formatModelLoadStats(progress)).toBe('Downloaded 24.3 / 63.7 MB (38%) · WebGPU');
 
-    const hud = deriveCaptureHudViewModel(
+    const hud = deriveImportHudViewModel(
       makeSnapshot({
         status: 'loading-model',
         stageStep: 1,
@@ -81,17 +76,13 @@ describe('Model loading progress display (downloading, compiling, ready)', () =>
     expect(hud.steps[1]?.label).toBe('2. Lyrics');
     expect(hud.steps[1]?.state).toBe('pending');
 
-    // Inactive capture or 0 seconds separated must keep Stop & Sing Now disabled
-    expect(deriveCaptureHudViewModel(makeSnapshot({ active: false, separatedSec: 20 })).canStopAndSing).toBe(false);
+    // Stop & Sing Now needs an import that has already separated something
+    expect(deriveImportHudViewModel(makeSnapshot({ active: false, separatedSec: 20 })).canStopAndSing).toBe(false);
+    expect(deriveImportHudViewModel(makeSnapshot({ separatedSec: 0 })).canStopAndSing).toBe(false);
+    expect(deriveImportHudViewModel(makeSnapshot({ separatedSec: 6.0 })).canStopAndSing).toBe(true);
     expect(
-      deriveCaptureHudViewModel(makeSnapshot({ active: true, capturedSec: 0, separatedSec: 0 })).canStopAndSing,
+      deriveImportHudViewModel(makeSnapshot({ status: 'syncing', separatedSec: 60 })).canStopAndSing,
     ).toBe(false);
-    expect(
-      deriveCaptureHudViewModel(makeSnapshot({ active: true, capturedSec: 12.5, separatedSec: 0 })).canStopAndSing,
-    ).toBe(false);
-    expect(
-      deriveCaptureHudViewModel(makeSnapshot({ active: true, capturedSec: 12.5, separatedSec: 6.0 })).canStopAndSing,
-    ).toBe(true);
   });
 
   it('uses indeterminate shimmer when totalBytes is unknown or while compiling WebGPU', () => {
@@ -100,7 +91,7 @@ describe('Model loading progress display (downloading, compiling, ready)', () =>
       loadedBytes: Math.round(12.5 * 1024 * 1024),
       message: 'Downloading vocal-removal model… 12.5 MB',
     };
-    const dlHud = deriveCaptureHudViewModel(
+    const dlHud = deriveImportHudViewModel(
       makeSnapshot({ status: 'loading-model', modelProgress: unknownSize }),
     );
     expect(dlHud.indeterminate).toBe(true);
@@ -115,7 +106,7 @@ describe('Model loading progress display (downloading, compiling, ready)', () =>
       executionProvider: 'webgpu',
       message: 'Compiling WebGPU shaders…',
     };
-    const compileHud = deriveCaptureHudViewModel(
+    const compileHud = deriveImportHudViewModel(
       makeSnapshot({ status: 'loading-model', modelProgress: compiling }),
     );
     expect(compileHud.indeterminate).toBe(true);
@@ -124,95 +115,72 @@ describe('Model loading progress display (downloading, compiling, ready)', () =>
   });
 });
 
-describe('5-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Capture -> 4. Separate -> 5. Sync / Live)', () => {
-  it('resolves all 5 steps in true execution order', () => {
-    expect(resolveCaptureStageStep('loading-model')).toBe(1);
-    expect(resolveCaptureStageStep('requesting-tab', 2)).toBe(2);
-    expect(resolveCaptureStageStep('buffering-initial', undefined, { pendingChunks: 0, separatedSec: 0 })).toBe(3);
-    expect(resolveCaptureStageStep('buffering-initial', undefined, { pendingChunks: 1, separatedSec: 0 })).toBe(4);
-    expect(resolveCaptureStageStep('buffering-initial', undefined, { pendingChunks: 0, separatedSec: 8.0 })).toBe(4);
-    expect(resolveCaptureStageStep('streaming')).toBe(5);
+describe('5-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Read File -> 4. Separate -> 5. Sync)', () => {
+  it('resolves the active step from the import status', () => {
+    expect(resolveImportStageStep('loading-model')).toBe(1);
+    expect(resolveImportStageStep('reading-file')).toBe(3);
+    expect(resolveImportStageStep('separating')).toBe(4);
+    expect(resolveImportStageStep('syncing')).toBe(5);
+    expect(resolveImportStageStep('error', 3)).toBe(3);
   });
 
-  it('marks 1. AI Model done when preloaded while 2. Lyrics and 3. Capture run in parallel', () => {
-    const steps = buildPipelineSteps(3, { modelReady: true, lyricsReady: false });
-    expect(steps.map((s) => `${s.label}:${s.state}`)).toEqual([
+  it('marks 1. AI Model done when preloaded while the file is read and lyrics are looked up', () => {
+    const hud = deriveImportHudViewModel(
+      makeSnapshot({ status: 'reading-file', modelReady: true, lyricsReady: false, fileReady: false }),
+    );
+    expect(hud.steps.map((s) => `${s.label}:${s.state}`)).toEqual([
       '1. AI Model:done',
       '2. Lyrics:active',
-      '3. Capture:active',
+      '3. Read File:active',
       '4. Separate:pending',
-      '5. Sync / Live:pending',
+      '5. Sync:pending',
     ]);
-
-    const hud = deriveCaptureHudViewModel(
-      makeSnapshot({
-        status: 'requesting-tab',
-        stageStep: 3,
-        modelReady: true,
-        lyricsReady: false,
-      }),
-    );
-    expect(hud.steps[0]?.state).toBe('done');
-    expect(hud.steps[1]?.state).toBe('active');
-    expect(hud.steps[2]?.state).toBe('active');
-    expect(hud.steps[3]?.state).toBe('pending');
-    expect(hud.steps[4]?.state).toBe('pending');
+    expect(hud.indeterminate).toBe(true);
+    expect(hud.statsText).toBe('Your file stays on this device');
   });
 
-  it('keeps 3. Capture active (never prematurely ✓ done) while still recording and separating chunks', () => {
-    const recordingHud = deriveCaptureHudViewModel(
-      makeSnapshot({
-        status: 'buffering-initial',
-        capturedSec: 121,
-        separatedSec: 112.5,
-        pendingChunks: 1,
-        totalDurationSec: 265,
-        isRecording: true,
-        modelReady: true,
-        lyricsReady: true,
-        isPreviewDsp: true,
-      }),
+  it('keeps 3. Read File done when waiting on the model after the file was decoded', () => {
+    const hud = deriveImportHudViewModel(
+      makeSnapshot({ status: 'loading-model', modelReady: false, lyricsReady: true, fileReady: true }),
     );
-    expect(recordingHud.stageStep).toBe(4);
-    expect(recordingHud.spinning).toBe(true);
-    expect(recordingHud.canStopAndSing).toBe(true);
-    expect(recordingHud.statsText).toBe('Recorded 2:01 / 4:25 · Separated 112.5s');
-    expect(recordingHud.steps.map((s) => `${s.label}:${s.state}`)).toEqual([
-      '1. AI Model:done',
-      '2. Lyrics:done',
-      '3. Capture:active',
-      '4. Separate:active',
-      '5. Sync / Live:pending',
-    ]);
+    expect(hud.steps.map((s) => s.state)).toEqual(['active', 'done', 'done', 'pending', 'pending']);
+  });
 
-    // Once recording stops/flushes (isRecording: false, stageStep: 5), 3. Capture turns done!
-    const finalizingHud = deriveCaptureHudViewModel(
-      makeSnapshot({
-        status: 'buffering-initial',
-        stageStep: 5,
-        capturedSec: 265,
-        separatedSec: 256,
-        pendingChunks: 0,
-        totalDurationSec: 265,
-        isRecording: false,
-        modelReady: true,
-        lyricsReady: true,
-      }),
+  it('shows separation progress, then syncing, then a retry hint on errors', () => {
+    const separating = deriveImportHudViewModel(
+      makeSnapshot({ separatedSec: 112.5, totalDurationSec: 265, modelReady: true, lyricsReady: true, fileReady: true }),
     );
-    expect(finalizingHud.steps[2]?.state).toBe('done');
-    expect(finalizingHud.steps[3]?.state).toBe('done');
-    expect(finalizingHud.steps[4]?.state).toBe('active');
+    expect(separating.stageStep).toBe(4);
+    expect(separating.message).toBe('Removing vocals · 1:52 / 4:25');
+    expect(separating.progressPercent).toBe(42);
+    expect(separating.indeterminate).toBe(false);
+    expect(separating.statsText).toBe('42% done · Your file stays on this device');
+    const statsWithEta = (remainingSec: number) =>
+      deriveImportHudViewModel(makeSnapshot({ separatedSec: 10, totalDurationSec: 100, remainingSec })).statsText;
+    expect(statsWithEta(12)).toBe('10% done · under a minute left · Your file stays on this device');
+    expect(statsWithEta(55)).toContain('about 1 min left');
+    expect(statsWithEta(560)).toContain('about 9 min left');
+
+    const syncing = deriveImportHudViewModel(
+      makeSnapshot({ status: 'syncing', separatedSec: 265, totalDurationSec: 265, modelReady: true, lyricsReady: true, fileReady: true }),
+    );
+    expect(syncing.steps.map((s) => s.state)).toEqual(['done', 'done', 'done', 'done', 'active']);
+
+    const failed = deriveImportHudViewModel(makeSnapshot({ status: 'error', errorMessage: 'Nope.' }));
+    expect(failed.message).toBe('Nope.');
+    expect(failed.indicatorTone).toBe('rose');
+    expect(failed.showStopAndSing).toBe(false);
   });
 });
 
 describe('Always-visible Live Status Pill states', () => {
   it('reflects background MDX AI & RoFormer AI preload cleanly', () => {
     const preloading = deriveLiveStatusPill({
-      capture: null,
+      songImport: null,
       isPlaying: false,
       isLoadingTrack: false,
       hasStartedPlayback: false,
-      ytStatus: 'idle',
+      videoStatus: 'idle',
       backgroundModel: {
         progress: {
           phase: 'downloading',
@@ -236,11 +204,11 @@ describe('Always-visible Live Status Pill states', () => {
     });
 
     const readyMdx = deriveLiveStatusPill({
-      capture: null,
+      songImport: null,
       isPlaying: false,
       isLoadingTrack: false,
       hasStartedPlayback: false,
-      ytStatus: 'idle',
+      videoStatus: 'idle',
       backgroundModel: {
         progress: null,
         ready: true,
@@ -257,11 +225,11 @@ describe('Always-visible Live Status Pill states', () => {
     });
 
     const readyRoformer = deriveLiveStatusPill({
-      capture: null,
+      songImport: null,
       isPlaying: false,
       isLoadingTrack: false,
       hasStartedPlayback: false,
-      ytStatus: 'idle',
+      videoStatus: 'idle',
       backgroundModel: {
         progress: null,
         ready: true,
@@ -278,11 +246,11 @@ describe('Always-visible Live Status Pill states', () => {
     });
 
     const readyFast = deriveLiveStatusPill({
-      capture: null,
+      songImport: null,
       isPlaying: false,
       isLoadingTrack: false,
       hasStartedPlayback: false,
-      ytStatus: 'idle',
+      videoStatus: 'idle',
       backgroundModel: {
         progress: null,
         ready: true,
@@ -299,137 +267,110 @@ describe('Always-visible Live Status Pill states', () => {
     });
   });
 
-  it('reflects active model loading, single-tab recording, buffering, and paused hold with spinner flags', () => {
+  it('reflects model loading, file reading, vocal removal, and errors with spinner flags', () => {
     expect(
       deriveLiveStatusPill({
-        capture: makeSnapshot({
+        songImport: makeSnapshot({
           status: 'loading-model',
           modelProgress: { phase: 'downloading', loadedBytes: 100, percent: 38, message: '' },
         }),
         isPlaying: false,
         isLoadingTrack: false,
         hasStartedPlayback: false,
-        ytStatus: 'idle',
+        videoStatus: 'idle',
       }),
     ).toEqual({ label: 'Loading AI Model · 38%', tone: 'amber', pulse: true, spinning: true });
 
     expect(
       deriveLiveStatusPill({
-        capture: makeSnapshot({
+        songImport: makeSnapshot({
           status: 'loading-model',
           modelProgress: { phase: 'compiling', loadedBytes: 100, executionProvider: 'webgpu', message: '' },
         }),
         isPlaying: false,
         isLoadingTrack: false,
         hasStartedPlayback: false,
-        ytStatus: 'idle',
+        videoStatus: 'idle',
       }),
     ).toEqual({ label: 'Compiling WebGPU…', tone: 'amber', pulse: true, spinning: true });
 
-    const singleTabRecording = makeSnapshot({
-      status: 'buffering-initial',
-      capturedSec: 24,
-      separatedSec: 16,
-      pendingChunks: 1,
-      totalDurationSec: 110,
-      isRecording: true,
-      ytRecordingStatus: 'playing',
-    });
-    expect(
+    const pillFor = (songImport: ImportStatusViewInput) =>
       deriveLiveStatusPill({
-        capture: singleTabRecording,
+        songImport,
         isPlaying: false,
         isLoadingTrack: false,
         hasStartedPlayback: false,
-        ytStatus: 'playing',
-      }),
-    ).toEqual({
-      label: 'Recording YouTube · 0:24 / 1:50 · Separating Vocals…',
+        videoStatus: 'paused',
+      });
+    expect(pillFor(makeSnapshot({ status: 'reading-file' }))).toEqual({
+      label: 'Reading File…',
+      tone: 'violet',
+      pulse: true,
+      spinning: true,
+    });
+    expect(pillFor(makeSnapshot({ separatedSec: 24, totalDurationSec: 110 }))).toEqual({
+      label: 'Removing Vocals · 0:24 / 1:50',
       tone: 'sky',
       pulse: true,
       spinning: true,
     });
-
-    expect(
-      deriveLiveStatusPill({
-        capture: makeSnapshot({
-          status: 'paused',
-          capturedSec: 24,
-          totalDurationSec: 110,
-          ytRecordingStatus: 'buffering',
-        }),
-        isPlaying: false,
-        isLoadingTrack: false,
-        hasStartedPlayback: false,
-        ytStatus: 'buffering',
-      }),
-    ).toEqual({ label: 'YouTube Buffering…', tone: 'amber', pulse: true, spinning: true });
-
-    expect(
-      deriveLiveStatusPill({
-        capture: makeSnapshot({
-          status: 'paused',
-          capturedSec: 24,
-          totalDurationSec: 110,
-          ytRecordingStatus: 'paused',
-        }),
-        isPlaying: false,
-        isLoadingTrack: false,
-        hasStartedPlayback: false,
-        ytStatus: 'paused',
-      }),
-    ).toEqual({ label: 'YouTube Paused — Recording Held', tone: 'amber', pulse: false, spinning: false });
+    expect(pillFor(makeSnapshot({ status: 'error' }))).toEqual({
+      label: 'Import Error',
+      tone: 'rose',
+      pulse: false,
+      spinning: false,
+    });
   });
 
-  it('reflects Ready to Sing (paused loaded song) and YouTube backdrop playback states', () => {
+  it('reflects Ready to Sing (paused loaded song) and video backdrop playback states', () => {
     expect(
       deriveLiveStatusPill({
-        capture: null,
+        songImport: null,
         isPlaying: false,
         isLoadingTrack: false,
         hasStartedPlayback: false,
         hasLoadedTrack: true,
-        ytStatus: 'paused',
+        videoStatus: 'paused',
       }),
     ).toEqual({ label: 'Ready to Sing', tone: 'emerald', pulse: false, spinning: false });
 
     expect(
       deriveLiveStatusPill({
-        capture: null,
+        songImport: null,
         isPlaying: true,
         isLoadingTrack: false,
         hasStartedPlayback: true,
-        ytStatus: 'buffering',
+        videoStatus: 'buffering',
       }),
-    ).toEqual({ label: 'YouTube Buffering…', tone: 'amber', pulse: true, spinning: true });
+    ).toEqual({ label: 'Video Buffering…', tone: 'amber', pulse: true, spinning: true });
 
     expect(
       deriveLiveStatusPill({
-        capture: null,
+        songImport: null,
         isPlaying: true,
         isLoadingTrack: false,
         hasStartedPlayback: true,
-        ytStatus: 'playing',
+        videoStatus: 'playing',
       }),
-    ).toEqual({ label: 'YouTube Video Playing', tone: 'emerald', pulse: true, spinning: false });
+    ).toEqual({ label: 'Video Playing', tone: 'emerald', pulse: true, spinning: false });
 
     expect(
       deriveLiveStatusPill({
-        capture: null,
+        songImport: null,
         isPlaying: true,
         isLoadingTrack: false,
         hasStartedPlayback: true,
-        ytStatus: 'ambient-fallback',
+        videoStatus: 'ambient-fallback',
       }),
     ).toEqual({ label: 'Playing · Ambient Stage', tone: 'violet', pulse: true, spinning: false });
 
     expect(
       deriveLiveStatusPill({
-        capture: null,
+        songImport: null,
         isPlaying: false,
         isLoadingTrack: false,
         hasStartedPlayback: true,
-        ytStatus: 'paused',
+        videoStatus: 'paused',
       }),
     ).toEqual({ label: 'Paused', tone: 'zinc', pulse: false, spinning: false });
   });
@@ -589,21 +530,20 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     expect(formatSignedSecText(Number.NaN)).toBe('0.0 s');
   });
 
-  it('renders Step 5 AI Precision Sync cleanly inside unified 5-step capture-hud with Stop & Sing hidden', () => {
+  it('renders Step 5 AI Precision Sync cleanly inside unified 5-step import-hud with Stop & Sing hidden', () => {
     const step5Snap = makeSnapshot({
       active: true,
-      status: 'streaming',
-      stageStep: 5,
+      status: 'syncing',
       modelReady: true,
       lyricsReady: true,
-      isRecording: false,
+      fileReady: true,
       aiSyncProgress: {
         message: 'Aligning lyrics to vocals (42%)…',
         percent: 42,
         indeterminate: false,
       },
     });
-    const hud = deriveCaptureHudViewModel(step5Snap);
+    const hud = deriveImportHudViewModel(step5Snap);
     expect(hud.visible).toBe(true);
     expect(hud.stageStep).toBe(5);
     expect(hud.spinning).toBe(true);
@@ -614,17 +554,17 @@ describe('Apple Music Sing 60 fps word fill, scrolling focus & pitch accuracy he
     expect(hud.steps.map((s) => `${s.label}:${s.state}`)).toEqual([
       '1. AI Model:done',
       '2. Lyrics:done',
-      '3. Capture:done',
+      '3. Read File:done',
       '4. Separate:done',
-      '5. Sync / Live:active',
+      '5. Sync:active',
     ]);
 
     const pill = deriveLiveStatusPill({
-      capture: step5Snap,
+      songImport: step5Snap,
       isPlaying: false,
       isLoadingTrack: false,
       hasStartedPlayback: false,
-      ytStatus: 'idle',
+      videoStatus: 'idle',
     });
     expect(pill.label).toBe('Syncing lyrics (42%)…');
     expect(pill.spinning).toBe(true);

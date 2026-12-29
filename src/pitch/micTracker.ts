@@ -100,6 +100,20 @@ export function computeTotalLatencySec(
 }
 
 /**
+ * Read the audio device's latency, leaving out `outputLatency` in Firefox: with a microphone
+ * open, reading it there can deadlock the audio backend and freeze the page (seen on Linux with
+ * Firefox 162). The user can still correct for it with the Mic Sync slider.
+ */
+export function readDeviceLatency(
+  audioContext: Pick<AudioContext, 'baseLatency' | 'outputLatency'>,
+  userAgent: string = navigator.userAgent,
+): Pick<AudioContext, 'baseLatency' | 'outputLatency'> {
+  return /\bFirefox\//.test(userAgent)
+    ? { baseLatency: audioContext.baseLatency, outputLatency: 0 }
+    : audioContext;
+}
+
+/**
  * Manages live browser microphone capture, AudioWorklet MPM pitch tracking,
  * Bluetooth headset detection, and latency-compensated timestamping.
  */
@@ -146,7 +160,7 @@ export class LiveMicTracker {
 
   /** Current total latency compensation in milliseconds. */
   public getTotalLatencyMs(): number {
-    return Math.round(computeTotalLatencySec(this.ctx, this.config) * 1000);
+    return Math.round(computeTotalLatencySec(readDeviceLatency(this.ctx), this.config) * 1000);
   }
 
   /** Update manual user calibration offset in milliseconds (takes effect immediately). */
@@ -265,7 +279,8 @@ export class LiveMicTracker {
 
     // Account for AudioContext + worklet + manual latency and any MessagePort queueing delay.
     const portDelaySec = Math.max(0, Math.min(0.08, this.ctx.currentTime - msg.timestampSec));
-    const totalLatencySec = computeTotalLatencySec(this.ctx, this.config) + portDelaySec;
+    const totalLatencySec =
+      computeTotalLatencySec(readDeviceLatency(this.ctx), this.config) + portDelaySec;
     const compensatedSongTimeSec = Math.max(0, this.getSongTimeSec() - totalLatencySec);
 
     this.onSample({

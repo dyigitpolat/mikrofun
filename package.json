@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Desktop Chrome pure-browser YouTube karaoke app with rolling tab capture, darkened video scrim, synced lyrics, scrolling pitch bars, and live mic scoring.",
+  "description": "Pure-browser karaoke app: upload a song or music video for in-browser vocal removal, synced lyrics, scrolling pitch bars, and live mic scoring.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@patdx/kuromoji": "^1.0.4",
+    "mediabunny": "^1.66.8",
     "onnxruntime-web": "^1.21.0"
   },
   "devDependencies": {

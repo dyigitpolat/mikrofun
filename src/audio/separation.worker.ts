@@ -121,6 +121,8 @@ const workerScope = globalThis as unknown as MinimalWorkerScope;
 
 let activeModelId: SeparationModelId = 'dsp-midside';
 let activeOnnxArch: OnnxModelArch = 'waveform-3d';
+let activeModelUrl: string | null = null;
+let activeProvider: 'webgpu' | 'wasm' = 'wasm';
 let ortSession: OrtSessionLike | null = null;
 let ortTensorCtor: (new (type: 'float32', data: Float32Array, dims: readonly number[]) => OrtTensorLike) | null = null;
 
@@ -493,6 +495,8 @@ async function handleInit(
       activeModelId = modelId;
       activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
       chosenProvider = provider;
+      activeModelUrl = modelUrl;
+      activeProvider = provider;
       break;
     } catch {
       if (provider === 'wasm') {
@@ -615,6 +619,27 @@ async function runRoformerChunk(
   return { vocalLeft: back.left, vocalRight: back.right };
 }
 
+/**
+ * Separate a chunk, falling back once from WebGPU to WASM. Some browsers create a WebGPU session
+ * without complaint and only fail when it first runs, which would otherwise lose the whole song.
+ */
+async function runOnnxChunkWithFallback(requestId: number, chunk: AudioChunk): Promise<SeparatedChunk> {
+  try {
+    return await runOnnxChunk(chunk);
+  } catch (error) {
+    if (activeProvider !== 'webgpu' || !activeModelUrl) {
+      throw error;
+    }
+    const modelBytes = await loadModelBytesWithCacheAndMirrors(requestId, activeModelUrl);
+    const ort = await import('onnxruntime-web');
+    await ortSession?.release().catch(() => undefined);
+    const session = await ort.InferenceSession.create(modelBytes, { executionProviders: ['wasm'] });
+    ortSession = session as unknown as OrtSessionLike;
+    activeProvider = 'wasm';
+    return runOnnxChunk(chunk);
+  }
+}
+
 async function runOnnxChunk(chunk: AudioChunk): Promise<SeparatedChunk> {
   if (!ortSession || !ortTensorCtor) {
     return runMidSideDsp(chunk, 'dsp-midside');
@@ -694,7 +719,7 @@ workerScope.onmessage = (event: MessageEvent<SeparationWorkerRequest>) => {
         await handleInit(msg.requestId, msg.modelId, msg.modelUrl, msg.preferWebGpu);
       } else if (msg.type === 'separate') {
         const result = ortSession
-          ? await runOnnxChunk(msg.chunk)
+          ? await runOnnxChunkWithFallback(msg.requestId, msg.chunk)
           : runMidSideDsp(msg.chunk, activeModelId);
         workerScope.postMessage(
           { type: 'separated', requestId: msg.requestId, result },
