@@ -46,13 +46,14 @@ export class LocalVideoBackdrop implements VideoBackdrop {
     video.setAttribute('aria-hidden', 'true');
     video.dataset['testid'] = 'local-video-backdrop';
 
-    video.addEventListener('loadeddata', () => {
-      // Audio-only files in a video container load fine but have no picture.
-      this.hasPicture = video.videoWidth > 0;
-      this.emit(this.hasPicture ? (video.paused ? 'paused' : 'playing') : 'ambient-fallback');
-    });
-    video.addEventListener('playing', () => this.emit(this.hasPicture ? 'playing' : 'ambient-fallback'));
-    video.addEventListener('pause', () => this.emit(this.hasPicture ? 'paused' : 'ambient-fallback'));
+    // iPhones load no frames until playback starts, so check for a picture at each of these.
+    for (const event of ['loadeddata', 'playing', 'pause']) {
+      video.addEventListener(event, () => {
+        // Audio-only files in a video container load fine but have no picture.
+        this.hasPicture = video.videoWidth > 0;
+        this.emit(this.hasPicture ? (video.paused ? 'paused' : 'playing') : 'ambient-fallback');
+      });
+    }
     video.addEventListener('error', () => {
       this.hasPicture = false;
       this.emit('ambient-fallback');

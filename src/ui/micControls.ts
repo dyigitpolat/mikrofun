@@ -3,6 +3,7 @@
  * and `±200 ms` Mic Sync calibration controller (persisted locally).
  */
 
+import { detectDevice, setMicrophoneInUse } from '../audio';
 import { LiveMicTracker } from '../pitch';
 import type { MicPitchSample } from '../types/karaoke';
 import { setSignedMsText, setTogglePillState, showStageToast, type StageDomRefs } from './stageView';
@@ -47,6 +48,7 @@ export class MicSessionController {
     }
 
     try {
+      setMicrophoneInUse(true);
       const ctx = new AudioContext({ latencyHint: 'interactive' });
       this.audioCtx = ctx;
       const tracker = new LiveMicTracker(ctx, this.getSongTimeSec, {
@@ -56,7 +58,6 @@ export class MicSessionController {
         },
         onSample: this.onSample,
         onHardwareWarning: (warning) => showStageToast(this.refs.toastContainer, warning, 'warning'),
-        onError: (err) => showStageToast(this.refs.toastContainer, err.message, 'error'),
       });
       await tracker.start();
       this.tracker = tracker;
@@ -68,8 +69,7 @@ export class MicSessionController {
       return true;
     } catch (err) {
       this.stop();
-      const msg = err instanceof Error ? err.message : 'Unable to start microphone.';
-      showStageToast(this.refs.toastContainer, msg, 'error');
+      showStageToast(this.refs.toastContainer, describeMicError(err), 'error');
       return false;
     }
   }
@@ -107,6 +107,7 @@ export class MicSessionController {
   public stop(): void {
     this.tracker?.stop();
     this.tracker = null;
+    setMicrophoneInUse(false);
     if (this.audioCtx) {
       void this.audioCtx.close().catch(() => undefined);
       this.audioCtx = null;
@@ -125,6 +126,19 @@ export class MicSessionController {
         : 'font-mono tabular-nums text-xs text-zinc-300';
     this.refs.micLatencyResetBtn.classList.toggle('hidden', this.manualOffsetMs === 0);
   }
+}
+
+/** Explain why the microphone did not start, and what the user can do about it. */
+export function describeMicError(err: unknown, isIos = detectDevice().isIos): string {
+  const name = err instanceof Error || err instanceof DOMException ? err.name : '';
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return isIos
+      ? 'The microphone is blocked. In Safari, open the page menu in the address bar → Website Settings → Microphone → Allow, then reload. If you opened this page inside another app, open it in Safari instead.'
+      : "The microphone is blocked. Allow it in your browser's site settings (next to the address bar), then try again.";
+  }
+  if (name === 'NotFoundError') return 'No microphone was found.';
+  if (name === 'NotReadableError') return 'Another app is using the microphone. Close it and try again.';
+  return err instanceof Error && err.message ? err.message : 'Unable to start microphone.';
 }
 
 function loadSavedMicLatencyMs(): number {

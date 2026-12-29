@@ -65,8 +65,6 @@ export interface LiveMicTrackerOptions {
   readonly onSample: (sample: MicPitchSample) => void;
   /** Invoked when a Bluetooth/HFP mic is detected (advises wired headphones or built-in mic). */
   readonly onHardwareWarning?: (warning: string) => void;
-  /** Invoked on unexpected mic or AudioWorklet errors. */
-  readonly onError?: (error: Error) => void;
 }
 
 /**
@@ -123,7 +121,6 @@ export class LiveMicTracker {
   private readonly workletUrl: string;
   private readonly onSample: (sample: MicPitchSample) => void;
   private readonly onHardwareWarning?: (warning: string) => void;
-  private readonly onError?: (error: Error) => void;
   private readonly smoother = new MedianPitchSmoother();
 
   private config: MicConfig;
@@ -144,7 +141,6 @@ export class LiveMicTracker {
     this.workletUrl = options.workletUrl ?? './worklets/mpm-processor.js';
     this.onSample = options.onSample;
     this.onHardwareWarning = options.onHardwareWarning;
-    this.onError = options.onError;
     this.config = { ...DEFAULT_MIC_CONFIG, ...options.config };
   }
 
@@ -183,10 +179,6 @@ export class LiveMicTracker {
     }
 
     try {
-      if (this.ctx.state === 'suspended') {
-        await this.ctx.resume();
-      }
-
       const audioConstraints: MediaTrackConstraints = {
         noiseSuppression: this.config.noiseSuppression,
         autoGainControl: this.config.autoGainControl,
@@ -194,8 +186,17 @@ export class LiveMicTracker {
         ...(this.config.deviceId ? { deviceId: { exact: this.config.deviceId } } : {}),
       };
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      // Ask for the microphone and wake the audio context in the same breath as the user's tap.
+      // Waiting for one before the other lets the tap expire, and Safari then refuses.
+      const pendingStream = navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      const pendingResume = this.ctx.resume().catch(() => undefined);
+      const stream = await pendingStream;
       this.stream = stream;
+      await pendingResume;
+      if (this.ctx.state !== 'running') {
+        // The permission prompt or the switch to recording can interrupt audio on iOS.
+        await this.ctx.resume();
+      }
 
       const audioTrack = stream.getAudioTracks()[0];
       this.activeDeviceLabel = audioTrack?.label ?? '';
@@ -235,9 +236,7 @@ export class LiveMicTracker {
       this.running = true;
     } catch (err) {
       this.stop();
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.onError?.(error);
-      throw error;
+      throw err instanceof Error ? err : new Error(String(err));
     }
   }
 

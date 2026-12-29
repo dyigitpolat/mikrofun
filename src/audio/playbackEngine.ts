@@ -5,7 +5,11 @@
  * lockstep start/pause/seek and 15 ms click-free gain crossfades.
  */
 
+import { claimPlaybackSession } from './audioSession';
+
 const CROSSFADE_SEC = 0.015;
+/** How long to wait for the audio hardware before starting anyway; it catches up when ready. */
+const RESUME_WAIT_MS = 600;
 const MAX_GUIDE_VOCAL_LEVEL = 0.4;
 
 /** Active audio monitoring mode for instant A/B listening on the karaoke stage. */
@@ -63,6 +67,10 @@ export class KaraokePlaybackEngine {
     orig.connect(master);
     master.connect(ctx.destination);
 
+    ctx.addEventListener('statechange', () => {
+      if (this.isPlaying && ctx.state !== 'running' && ctx.state !== 'closed') void this.wake();
+    });
+
     this.ctx = ctx;
     this.masterGain = master;
     this.instrumentalGain = inst;
@@ -114,13 +122,27 @@ export class KaraokePlaybackEngine {
     this.isPlaying = false;
   }
 
+  /**
+   * Get the audio hardware running. Call it directly from a tap, before waiting on anything else:
+   * iOS only allows sound that starts from one. iOS also reports `interrupted` after calls, screen
+   * locks, or a microphone starting, and needs the same nudge then.
+   *
+   * Song time follows the audio clock, so if the hardware takes longer than expected the song
+   * simply waits at its current position instead of running ahead in silence.
+   */
+  async wake(): Promise<void> {
+    claimPlaybackSession();
+    const ctx = this.ensureAudioGraph();
+    if (ctx.state === 'running') return;
+    await Promise.race([
+      ctx.resume().catch(() => undefined),
+      new Promise((resolve) => setTimeout(resolve, RESUME_WAIT_MS)),
+    ]);
+  }
+
   /** Start or resume playback (must be called inside a user gesture on first play). */
   async play(): Promise<void> {
-    const ctx = this.ensureAudioGraph();
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
-    }
-
+    await this.wake();
     if (!this.fullBuffers || this.isPlaying) {
       return;
     }

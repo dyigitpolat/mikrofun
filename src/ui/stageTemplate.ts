@@ -560,7 +560,7 @@ function buildStageMarkup(): string {
         class="hidden fixed inset-3 z-50 pointer-events-none items-center justify-center rounded-3xl border-2 border-dashed border-violet-400/80 bg-zinc-950/80 text-xl font-bold text-white"
       >Drop your song to start</div>
 
-      <div data-testid="toast-container" class="pointer-events-none fixed top-16 left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 items-center"></div>
+      <div data-testid="toast-container" class="pointer-events-none fixed top-16 inset-x-0 px-3 z-50 flex flex-col gap-2 items-center"></div>
     </main>
   `;
 }

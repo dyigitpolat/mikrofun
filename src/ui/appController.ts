@@ -148,6 +148,13 @@ export class KaraokeAppController {
     this.setSettingsOpen(false);
   };
 
+  /** Phones cut the sound while the page is in the background; bring it back on return. */
+  private readonly handleVisibilityChange = (): void => {
+    if (document.visibilityState === 'visible' && this.playback.getIsPlaying()) {
+      void this.playback.wake();
+    }
+  };
+
   private readonly handleDocumentKeyDown = (event: KeyboardEvent): void => {
     if (this.settingsOpen && event.key === 'Escape') {
       this.setSettingsOpen(false);
@@ -308,6 +315,7 @@ export class KaraokeAppController {
     this.wireControls();
     document.addEventListener('click', this.handleDocumentClick);
     document.addEventListener('keydown', this.handleDocumentKeyDown);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
     this.refreshLiveStatusPill();
     this.startRenderLoop();
     void this.bootstrap();
@@ -317,6 +325,7 @@ export class KaraokeAppController {
     cancelAnimationFrame(this.rafId);
     document.removeEventListener('click', this.handleDocumentClick);
     document.removeEventListener('keydown', this.handleDocumentKeyDown);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     this.cancelAiPrecisionSync(false);
     this.tutorialTour.destroy();
     this.micSession.stop();
@@ -1274,7 +1283,10 @@ export class KaraokeAppController {
     if (!allowToggleOff && this.micSession.isActive()) {
       return;
     }
-    const micNowActive = await this.micSession.toggle();
+    // Both must start from this tap: the microphone request, and the sound that follows it.
+    const pendingMic = this.micSession.toggle();
+    void this.playback.wake();
+    const micNowActive = await pendingMic;
     if (
       micNowActive &&
       this.hasLoadedTrack &&

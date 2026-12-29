@@ -74,5 +74,6 @@ export {
 export { SongOpfsCache, buildCacheKey } from './opfsCache';
 export type { CachedSongData, CachedSongSaveInput } from './opfsCache';
 
+export { claimPlaybackSession, setMicrophoneInUse } from './audioSession';
 export { KaraokePlaybackEngine } from './playbackEngine';
 export type { PlaybackMonitorMode, TrackAudioBuffers, TrackAudioUrls } from './playbackEngine';
