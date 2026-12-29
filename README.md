@@ -35,7 +35,7 @@ npm run preview     # Serve production build locally
 
 - `src/types/karaoke.ts` — Shared strict TypeScript interfaces (zero `any`)
 - `src/audio/` — Media file reader/decoder, local & YouTube video backdrops, COLA Hann `StemBuilder`, Web Worker `ChunkSeparator`, `GpuUnet` (runs the vocal model in Safari without ONNX Runtime), `SongOpfsCache`, and `KaraokePlaybackEngine`
-- `src/lyrics/` — YouTube title cleaner, LRC/ELRC/`lyricsfile` parser, CORS LRCLIB + SponsorBlock client, Hangul/multilingual romanizer, bleed-adaptive VAD drift detector, and CTC Viterbi aligner
+- `src/lyrics/` — YouTube title cleaner, LRC/ELRC/`lyricsfile` parser, CORS LRCLIB + SponsorBlock client, Hangul/multilingual romanizer, aligner that fits timed lyrics to the extracted vocals (start, tempo, longer breaks, cut sections), and CTC Viterbi aligner
 - `src/pitch/` — McLeod Pitch Method (MPM), `AudioWorklet` live mic tracker, offline melody/note-bar extractor, and cosine pitch-scoring engine
 - `src/ui/` — 60 fps `PitchStageCanvas`, Apple Music Sing `LyricsOverlayController`, `SongImportController`, stage layout/bindings, modals, status formatters, and `AppController`
 - `public/worklets/` — Zero-allocation `mpm-processor.js` AudioWorklet

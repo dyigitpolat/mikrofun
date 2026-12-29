@@ -8,7 +8,7 @@
  * 3. **Read**: decode the file and read its tags; look up lyrics in parallel with the rest.
  * 4. **Separate**: remove vocals window by window, building stems and extracting melody bars.
  *    **"Stop & Sing Now"** ends this early and keeps the part that is ready.
- * 5. **Sync & save**: auto-sync or drift-correct the lyrics and store everything in OPFS.
+ * 5. **Sync & save**: fit the lyrics to the vocals and store everything in OPFS.
  */
 
 import {
@@ -35,11 +35,8 @@ import {
 } from '../audio';
 import {
   alignLyricsTrackWithCtcModel,
-  applyOffsetToTrack,
   autoSyncPlainLyricsToVocals,
-  detectLyricsDrift,
-  findFirstVocalOnsetSec,
-  shouldApplyAutoDriftShift,
+  syncTrackToVocals,
   type CtcAlignProgress,
 } from '../lyrics';
 import { DEFAULT_OFFLINE_CLARITY_MIN, extractMelodyFromVocalStem } from '../pitch';
@@ -599,7 +596,7 @@ export class SongImportController {
 
   /**
    * Sync priority: explicit user LRC > pending user plain lyrics (auto-sync to vocals)
-   * > unsynced LRCLIB plain fallback (auto-sync) > synced LRCLIB + vocal-activity drift check.
+   * > unsynced LRCLIB plain fallback (auto-sync) > timed lyrics, fitted to the vocals.
    */
   private async syncLyrics(
     vocalMono16k: Float32Array,
@@ -619,30 +616,10 @@ export class SongImportController {
       return { lyrics: synced, autoSyncedPlainLyrics: true };
     }
 
-    if (
-      !this.isPreviewDsp &&
-      lyrics &&
-      lyrics.isSynced &&
-      lyrics.lines.length > 0 &&
-      lyrics.source !== 'user-pasted'
-    ) {
-      const drift = detectLyricsDrift(vocalMono16k, lyrics.lines);
-      const firstVocalOnsetSec = findFirstVocalOnsetSec(vocalMono16k);
-      if (
-        shouldApplyAutoDriftShift({
-          drift,
-          lines: lyrics.lines,
-          audioDurationSec: durationSec,
-          firstVocalOnsetSec,
-        })
-      ) {
-        return {
-          lyrics: applyOffsetToTrack(lyrics, Math.round(drift.estimatedOffsetMs)),
-          autoSyncedPlainLyrics: false,
-        };
-      }
-    }
-    return { lyrics, autoSyncedPlainLyrics: false };
+    return {
+      lyrics: lyrics && !this.isPreviewDsp ? syncTrackToVocals(lyrics, vocalMono16k) : lyrics,
+      autoSyncedPlainLyrics: false,
+    };
   }
 
   /** Word-by-word AI alignment with HUD progress. Returns `null` if it fails or is cancelled. */

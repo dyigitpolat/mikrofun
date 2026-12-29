@@ -63,14 +63,10 @@ export {
   alignPreparedLinesWithCtc,
   alignWordsWithCtc,
   computeVocalActivityMask,
-  detectLyricsDrift,
-  findFirstVocalOnsetSec,
   planAudioChunks,
-  shouldApplyAutoDriftShift,
   stitchChunkLogProbs,
   viterbiCtcAlign,
   type AlignedCtcToken,
-  type AutoDriftShiftGuardParams,
   type CtcChunkEmission,
   type CtcChunkSlice,
   type PreparedCtcLine,
@@ -95,3 +91,5 @@ export {
   parsePlainLyricLines,
   type VocalSpan,
 } from './plainAutoSync';
+
+export { VOCAL_SYNC_VERSION, syncTrackToVocals } from './vocalAligner';

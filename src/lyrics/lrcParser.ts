@@ -157,9 +157,8 @@ export function parseLrc(rawLrc: string): LyricLine[] {
     for (const m of tsMatches) {
       const start = parseTimestampSec(m[1] ?? '0', m[2] ?? '0', m[3]);
       const words = hasWordTags ? parseElrcWords(body, start) : [];
-      if (plainText || words.length > 0) {
-        entries.push({ start, end: null, text: plainText, words });
-      }
+      // A timestamp without text marks where the previous line stops.
+      entries.push({ start, end: null, text: plainText, words });
     }
   }
 
@@ -176,7 +175,7 @@ export function parseLrc(rawLrc: string): LyricLine[] {
     }
   }
 
-  return finalizeLineEnds(entries);
+  return finalizeLineEnds(entries).filter((line) => line.text || line.words.length > 0);
 }
 
 function unquoteYamlScalar(raw: string): string {
@@ -338,7 +337,7 @@ export function parseLyricsfileYaml(rawYaml: string): LyricLine[] {
   return finalizeLineEnds(entries);
 }
 
-function estimateWordWeight(word: string): number {
+export function estimateWordWeight(word: string): number {
   // Weight Korean/CJK syllables slightly higher since 1 Hangul block = 1 full syllable.
   let weight = 0;
   for (const ch of word) {

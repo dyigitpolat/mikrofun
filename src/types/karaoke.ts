@@ -150,7 +150,7 @@ export interface CachedSongEntry {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Online Lyrics Lookup, Synced Timings & Vocal-Activity Drift Analysis
+// 2. Online Lyrics Lookup, Synced Timings & Alignment
 // ---------------------------------------------------------------------------
 
 /** Single timed word inside a karaoke lyric line. */
@@ -193,6 +193,8 @@ export interface LyricsTrack {
   readonly matchedTitle?: string;
   /** True when the user picked or approved these lyrics, so they are never second-guessed. */
   readonly confirmedByUser?: boolean;
+  /** Set once the timing has been fitted to this song's own vocals (`matched`), or that was tried. */
+  readonly vocalSync?: { readonly version: number; readonly matched: boolean };
   /** True when `lines` contain valid karaoke timestamps. */
   readonly isSynced: boolean;
   /** True when at least one line carries word-level timestamps. */
@@ -203,25 +205,6 @@ export interface LyricsTrack {
   readonly lines: readonly LyricLine[];
   /** Plain-text lyrics fallback when unsynced. */
   readonly plainLyrics: string;
-}
-
-/** Recommended alignment windowing strategy from vocal-activity cross-correlation. */
-export type AlignmentMode = 'windowed_ctc' | 'shifted_windowed_ctc' | 'full_stem_ctc';
-
-/** Output of cross-correlating vocal-stem RMS activity against LRC line intervals. */
-export interface DriftAnalysis {
-  /** Estimated global offset to ADD to LRC timestamps in milliseconds. */
-  readonly estimatedOffsetMs: number;
-  /** Normalized correlation at 0 ms shift in [-1, 1]. */
-  readonly correlationAtZero: number;
-  /** Peak correlation achieved at `estimatedOffsetMs` in [-1, 1]. */
-  readonly correlationAtBest: number;
-  /** `correlationAtBest - correlationAtZero`. */
-  readonly correlationImprovement: number;
-  /** Recommended downstream sync strategy. */
-  readonly recommendedMode: AlignmentMode;
-  /** Human-readable explanation for UI/debug diagnostics. */
-  readonly reason: string;
 }
 
 /** Request payload for online lyrics + SponsorBlock intro offset lookup. */

@@ -32,6 +32,8 @@ import {
   isSameSong,
   lookupLyrics,
   rerankCandidatesForVideoDuration,
+  syncTrackToVocals,
+  VOCAL_SYNC_VERSION,
   type CtcAlignProgress,
 } from '../lyrics';
 import {
@@ -362,6 +364,12 @@ export class KaraokeAppController {
   }
 
   /** Return the loaded song's 16 kHz mono vocal stem, or `null` until a song has been prepared. */
+  /** Retime lyrics to the loaded song's vocals; the quick preview separation is too rough for it. */
+  private fitToActiveVocals(track: LyricsTrack): LyricsTrack {
+    const vocal = this.activeVocalMono16k;
+    return vocal && !this.activeTrackIsFastMode ? syncTrackToVocals(track, vocal.samples) : track;
+  }
+
   public getActiveVocalMono16k(): { readonly samples: Float32Array; readonly sampleRate: number } | null {
     return this.activeVocalMono16k;
   }
@@ -475,6 +483,12 @@ export class KaraokeAppController {
       if (repaired !== effectiveLyrics) {
         effectiveLyrics = repaired;
         lyricsUpdated = true;
+      }
+      // Songs saved before timing was fitted to the vocals get it now, once.
+      if (needsVocalSync(effectiveLyrics)) {
+        effectiveLyrics = this.fitToActiveVocals(effectiveLyrics);
+        lyricsUpdated = true;
+        if (effectiveLyrics.vocalSync?.matched) saveSongLyricOffsetMs(metadata.id, 0);
       }
     }
 
@@ -602,7 +616,8 @@ export class KaraokeAppController {
               vocal.sampleRate,
               this.activeDurationSec,
             )
-          : lyrics;
+          : this.fitToActiveVocals(lyrics);
+      if (isLateFind) saveSongLyricOffsetMs(this.activeSongMetadata?.id, 0);
       this.applyLyricsTrack(track, trackShouldAutoRomanize(track, metadata.language));
       if (isLateFind) {
         this.lyricsConfirmedByUser = confidence === 'high';
@@ -655,6 +670,7 @@ export class KaraokeAppController {
         this.songImport.setPendingPlainLyrics(this.pendingPlainLyrics);
       }
     } else {
+      chosenTrack = this.fitToActiveVocals(chosenTrack);
       this.pendingPlainLyrics = null;
       this.songImport.setPendingPlainLyrics(null);
       this.songImport.setManualLyricsOverride(chosenTrack);
@@ -743,6 +759,7 @@ export class KaraokeAppController {
       return;
     }
 
+    track = this.fitToActiveVocals(track);
     this.pendingPlainLyrics = null;
     this.songImport.setPendingPlainLyrics(null);
     this.songImport.setManualLyricsOverride(track);
@@ -771,6 +788,7 @@ export class KaraokeAppController {
 
     if (
       hasLyricText(current) &&
+      !current.vocalSync?.matched &&
       !this.lyricsConfirmedByUser &&
       this.activeLyricCandidates.length > 1
     ) {
@@ -792,22 +810,23 @@ export class KaraokeAppController {
             ? Math.abs(songDurationSec - best.durationSec)
             : Infinity;
         if (currentDelta - bestDelta >= LYRIC_DURATION_MISMATCH_THRESHOLD_SEC) {
-          this.activeLyricsTrack = best.track;
+          const track = this.fitToActiveVocals(best.track);
+          this.activeLyricsTrack = track;
           this.activeLyricDurationSec = best.durationSec;
-          this.activeLyricsPlain = best.track.plainLyrics;
-          const shouldRomanize = trackShouldAutoRomanize(best.track, this.activeSongMetadata?.language);
+          this.activeLyricsPlain = track.plainLyrics;
+          const shouldRomanize = trackShouldAutoRomanize(track, this.activeSongMetadata?.language);
           if (shouldRomanize) {
             this.lyricsOverlay.setShowRomanization(true);
             setTogglePillState(this.refs.romanizationBtn, true, 'sky');
           }
-          this.lyricsOverlay.setTrack(best.track, this.lyricUserOffsetMs);
+          this.lyricsOverlay.setTrack(track, this.lyricUserOffsetMs);
           this.lyricsOverlay.update(this.playback.getCurrentTime());
-          this.updateLyricsPresenceUi(best.track.lines.length > 0 || best.track.plainLyrics.trim().length > 0);
+          this.updateLyricsPresenceUi(track.lines.length > 0 || track.plainLyrics.trim().length > 0);
           this.applyEffectiveNoteBars(false);
           if (this.importSnapshot.active) {
-            this.songImport.setManualLyricsOverride(best.track);
+            this.songImport.setManualLyricsOverride(track);
           }
-          this.maybeEnrichJapaneseRomaji(best.track);
+          this.maybeEnrichJapaneseRomaji(track);
         }
       }
     }
@@ -818,7 +837,10 @@ export class KaraokeAppController {
       songDurationSec,
       LYRIC_DURATION_MISMATCH_THRESHOLD_SEC,
     );
-    if (check.isMismatch && !this.lyricsConfirmedByUser) {
+    // Timing that follows this recording's own vocals no longer depends on matching lengths.
+    if (this.activeLyricsTrack?.vocalSync?.matched) {
+      this.activeLyricDurationMismatchReason = null;
+    } else if (check.isMismatch && !this.lyricsConfirmedByUser) {
       this.activeLyricDurationMismatchReason = check.reason;
     } else if (!check.isMismatch) {
       this.activeLyricDurationMismatchReason = null;
@@ -1653,6 +1675,11 @@ function describeStageLoadingMessage(snap: ImportSnapshot): string | null {
     case 'error':
       return null;
   }
+}
+
+/** Timed lyrics found online that the current method has not yet fitted to the vocals. */
+function needsVocalSync(track: LyricsTrack): boolean {
+  return track.source === 'lrclib' && track.isSynced && (track.vocalSync?.version ?? 0) < VOCAL_SYNC_VERSION;
 }
 
 /** Length of the whole song, even when the user stopped early and only its start was prepared. */

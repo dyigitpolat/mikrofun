@@ -16,12 +16,10 @@ import {
   containsJapaneseScript,
   containsKanji,
   createManualLyricsTrack,
-  detectLyricsDrift,
   detectScriptLanguageHint,
   detectVocalSpans,
   enrichLyricsTrackWithJapaneseRomaji,
   extractCleanLinesForCtc,
-  findFirstVocalOnsetSec,
   foldToAscii,
   interpolateLineWords,
   kanaToRomaji,
@@ -35,7 +33,6 @@ import {
   romanizeForCtc,
   romanizeJapaneseText,
   scoreLrclibCandidate,
-  shouldApplyAutoDriftShift,
   stitchChunkLogProbs,
   stringSimilarity,
   viterbiCtcAlign,
@@ -155,6 +152,15 @@ describe('titleCleaner', () => {
 });
 
 describe('lrcParser', () => {
+  it('ends a line at an empty timestamp, so it does not linger through a break', () => {
+    const lines = parseLrc('[00:10.00]Before the solo\n[00:14.00]\n[00:40.00]After it\n[00:44.00]Next');
+    expect(lines.map(({ start, end, text }) => ({ start, end, text }))).toEqual([
+      { start: 10, end: 14, text: 'Before the solo' },
+      { start: 40, end: 44, text: 'After it' },
+      expect.objectContaining({ start: 44, text: 'Next' }),
+    ]);
+  });
+
   it('parses compressed multi-timestamp LRC, [offset:], and ELRC inline word tags', () => {
     const raw = `
       [ti:Demo Song]
@@ -956,7 +962,7 @@ describe('romanize', () => {
 });
 
 describe('ctcAligner', () => {
-  it('recovers a +7500 ms intro offset through -9 dB continuous backing bleed via p15 adaptive VAD', () => {
+  it('tells singing from -9 dB continuous backing bleed via p15 adaptive VAD', () => {
     const albumLines: LyricLine[] = [
       { start: 1.5, end: 4.0, text: 'First phrase here', words: [] },
       { start: 5.5, end: 7.5, text: 'Second shorter line', words: [] },
@@ -971,118 +977,6 @@ describe('ctcAligner', () => {
     expect(vad.activeRatio).toBeGreaterThan(0.2);
     expect(vad.activeRatio).toBeLessThan(0.7);
 
-    const drift = detectLyricsDrift(noisyStem, albumLines);
-    expect(Math.abs(drift.estimatedOffsetMs - 7500)).toBeLessThanOrEqual(60);
-    expect(drift.correlationAtBest).toBeGreaterThan(0.85);
-    expect(drift.recommendedMode).toBe('shifted_windowed_ctc');
-  });
-
-  it('guards automatic global drift shifts against partial clips, weak improvements, and bogus pre-vocal shifts', () => {
-    // 1. findFirstVocalOnsetSec skips a brief 0.2 s blip at 1.0 s and locks onto sustained singing at 17.0 s
-    const stem = synthesizeBursts(
-      30.0,
-      [
-        [1.0, 1.2],
-        [17.0, 22.0],
-      ],
-      12.0,
-    );
-    const onset = findFirstVocalOnsetSec(stem, 0.5);
-    expect(onset).not.toBeNull();
-    expect(onset!).toBeGreaterThanOrEqual(16.9);
-    expect(onset!).toBeLessThanOrEqual(17.1);
-    expect(findFirstVocalOnsetSec(new Float32Array(16000 * 5))).toBeNull();
-
-    const fullSongLines: LyricLine[] = [
-      { start: 5.0, end: 9.0, text: '나는 내가 빛나는 별인 줄 알았어요', words: [] },
-      { start: 60.0, end: 65.0, text: '한 번도 의심한 적 없었죠', words: [] },
-      { start: 180.0, end: 185.0, text: '몰랐어요 난 내가 벌레라는 것을', words: [] },
-    ];
-
-    const strongPositiveMvDrift = {
-      estimatedOffsetMs: 12000,
-      correlationAtZero: 0.22,
-      correlationAtBest: 0.78,
-      correlationImprovement: 0.56,
-      recommendedMode: 'shifted_windowed_ctc' as const,
-      reason: 'MV intro offset',
-    };
-
-    // Accepts legitimate +12000 ms MV intro shift on a full song landing right on firstVocalOnsetSec = 17.0 s
-    expect(
-      shouldApplyAutoDriftShift({
-        drift: strongPositiveMvDrift,
-        lines: fullSongLines,
-        audioDurationSec: 200,
-        firstVocalOnsetSec: 17.0,
-      }),
-    ).toBe(true);
-
-    // Rejects partial Stop & Sing Now clip (< 45 s or < 60% of lastLineEnd = 185 s)
-    expect(
-      shouldApplyAutoDriftShift({
-        drift: strongPositiveMvDrift,
-        lines: fullSongLines,
-        audioDurationSec: 32,
-        firstVocalOnsetSec: 17.0,
-      }),
-    ).toBe(false);
-    expect(
-      shouldApplyAutoDriftShift({
-        drift: strongPositiveMvDrift,
-        lines: fullSongLines,
-        audioDurationSec: 90, // 90 < 185 * 0.60 = 111
-        firstVocalOnsetSec: 17.0,
-      }),
-    ).toBe(false);
-
-    // Rejects weak correlation or weak improvement (ballad with already-good sync)
-    expect(
-      shouldApplyAutoDriftShift({
-        drift: {
-          ...strongPositiveMvDrift,
-          correlationAtBest: 0.44,
-          correlationImprovement: 0.2,
-        },
-        lines: fullSongLines,
-        audioDurationSec: 200,
-        firstVocalOnsetSec: 17.0,
-      }),
-    ).toBe(false);
-    expect(
-      shouldApplyAutoDriftShift({
-        drift: {
-          ...strongPositiveMvDrift,
-          correlationAtZero: 0.68,
-          correlationAtBest: 0.78,
-          correlationImprovement: 0.1,
-        },
-        lines: fullSongLines,
-        audioDurationSec: 200,
-        firstVocalOnsetSec: 17.0,
-      }),
-    ).toBe(false);
-
-    // Rejects bogus -6000 ms shift that pulls Line 1 (already aligned at 15.0 s) before firstVocalOnsetSec (15.0 s)
-    const alignedBalladLines: LyricLine[] = [
-      { start: 15.0, end: 19.0, text: 'First ballad line', words: [] },
-      { start: 180.0, end: 185.0, text: 'Final ballad line', words: [] },
-    ];
-    expect(
-      shouldApplyAutoDriftShift({
-        drift: {
-          estimatedOffsetMs: -6000,
-          correlationAtZero: 0.35,
-          correlationAtBest: 0.62,
-          correlationImprovement: 0.27,
-          recommendedMode: 'shifted_windowed_ctc',
-          reason: 'spurious negative shift',
-        },
-        lines: alignedBalladLines,
-        audioDurationSec: 200,
-        firstVocalOnsetSec: 15.0,
-      }),
-    ).toBe(false);
   });
 
   it('performs exact expanded-state CTC Viterbi alignment enforcing repeat-token blanks & Hangul romanization', () => {
