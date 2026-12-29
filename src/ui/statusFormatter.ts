@@ -45,6 +45,8 @@ export interface ImportStatusViewInput {
   readonly totalDurationSec?: number;
   /** Estimated time until all vocals are removed, once at least one part is done. */
   readonly remainingSec?: number;
+  /** What is running the vocal model. */
+  readonly provider?: 'webgpu' | 'wasm' | 'dsp';
   readonly errorMessage?: string;
   /** Optional Step-5 word-by-word lyric alignment progress rendered inside the unified 5-step HUD. */
   readonly aiSyncProgress?: {
@@ -234,12 +236,15 @@ export function formatRemaining(remainingSec: number): string {
   return `about ${Math.max(1, Math.round(remainingSec / 60))} min left`;
 }
 
+const ENGINE_LABELS = { webgpu: ' on GPU', wasm: ' on CPU', dsp: '' } as const;
+
 /** Build the primary status headline for `SongImportController` snapshots. */
 export function describeImportMessage(params: {
   readonly status: ImportStatus;
   readonly separatedSec: number;
   readonly modelProgress?: ModelLoadProgress;
   readonly totalDurationSec?: number;
+  readonly provider?: 'webgpu' | 'wasm' | 'dsp';
   readonly errorMessage?: string;
 }): string {
   switch (params.status) {
@@ -249,7 +254,7 @@ export function describeImportMessage(params: {
       return params.modelProgress?.message || 'Loading vocal-removal AI model…';
     case 'separating':
       return params.totalDurationSec !== undefined && params.totalDurationSec > 0
-        ? `Removing vocals · ${formatTime(params.separatedSec)} / ${formatTime(params.totalDurationSec)}`
+        ? `Removing vocals${ENGINE_LABELS[params.provider ?? 'dsp']} · ${formatTime(params.separatedSec)} / ${formatTime(params.totalDurationSec)}`
         : 'Removing vocals…';
     case 'syncing':
       return 'Finishing up & syncing lyrics…';
@@ -316,6 +321,7 @@ export function deriveImportHudViewModel(snap: ImportStatusViewInput): ImportHud
       separatedSec: snap.separatedSec,
       ...(snap.modelProgress ? { modelProgress: snap.modelProgress } : {}),
       ...(snap.totalDurationSec !== undefined ? { totalDurationSec: snap.totalDurationSec } : {}),
+      ...(snap.provider !== undefined ? { provider: snap.provider } : {}),
       ...(snap.errorMessage ? { errorMessage: snap.errorMessage } : {}),
     });
 

@@ -85,6 +85,7 @@ export interface ImportSnapshot {
   readonly fileReady?: boolean;
   readonly totalDurationSec?: number;
   readonly remainingSec?: number;
+  readonly provider?: 'webgpu' | 'wasm' | 'dsp';
   readonly errorMessage?: string;
   readonly aiSyncProgress?: {
     readonly message: string;
@@ -313,10 +314,23 @@ export class SongImportController {
       if (!this.importing) void this.releaseIdleModel();
       return null;
     }
+    if (this.activeProvider === 'wasm') {
+      this.callbacks.onToast(this.explainSlowMode(), 'warning');
+    }
     await this.separateSong(song, isStale);
     if (isStale()) return null;
     await this.releaseIdleModel();
     return { hasVideo: info.hasVideo, lyricsSettled };
+  }
+
+  private explainSlowMode(): string {
+    const problem = this.separator.getStatus().note;
+    if (problem) {
+      return `The GPU could not start, so this will be slow. (${problem.slice(0, 140)})`;
+    }
+    return this.device.isIos
+      ? 'No GPU access, so this will be slow. Updating to iOS 26 or newer makes it much faster.'
+      : 'This browser offers no GPU access, so this will be slow.';
   }
 
   /** On iOS, unload the model whenever it is not in use; the next song reloads it from cache. */
@@ -445,6 +459,7 @@ export class SongImportController {
           status: 'separating',
           separatedSec: this.separatedDurationSec,
           totalDurationSec: song.duration,
+          provider: this.activeProvider,
         }),
       );
       const separated = await this.separator.separate({
@@ -457,6 +472,10 @@ export class SongImportController {
       });
       if (isStale()) return;
       stems.addChunk(separated, span.isLast);
+      if (this.activeProvider === 'webgpu' && separated.provider === 'wasm') {
+        this.activeProvider = 'wasm';
+        this.callbacks.onToast('The GPU stopped responding, so the rest will be slower.', 'warning');
+      }
       this.separatedDurationSec = separated.startSec + separated.durationSec;
 
       const melody = extractMelodyFromVocalStem(separated.vocalMono16k, 16000, separated.startSec, {
@@ -716,6 +735,7 @@ export class SongImportController {
         modelUrl,
         preferWebGpu: webgpu,
         mdxFrames: this.device.mdxFrames,
+        gpuEngine: this.device.gpuEngine,
         onProgress: (progress) => {
           this.lastModelProgress = progress;
           this.callbacks.onBackgroundModelStatus?.({
@@ -849,6 +869,7 @@ export class SongImportController {
           }
         : {}),
       ...(active && this.songDurationSec > 0 ? { totalDurationSec: this.songDurationSec } : {}),
+      ...(status === 'separating' ? { provider: this.activeProvider } : {}),
       ...(status === 'separating' && this.separatedDurationSec > 0
         ? { remainingSec: this.estimateRemainingSec() }
         : {}),

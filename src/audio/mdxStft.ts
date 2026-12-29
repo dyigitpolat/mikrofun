@@ -18,6 +18,8 @@ export const MDX_DIM_F = 3072;
 export const MDX_DIM_T = 256;
 /** Shorter window for phones: about a third of the memory for ~0.6 dB less separation. */
 export const MDX_SHORT_DIM_T = 64;
+/** Middle ground for Safari on a Mac, whose GPU buffers may not hold a full window. */
+export const MDX_MEDIUM_DIM_T = 128;
 export const MDX_TRIM = MDX_N_FFT / 2; // 3840
 export const MDX_CHUNK_SIZE = MDX_HOP_LENGTH * (MDX_DIM_T - 1); // 261_120
 /** Samples covered by a model window of `frames` STFT frames. */
@@ -617,6 +619,8 @@ export async function runMdxSegmented(
   overlap: number = MDX_DEFAULT_OVERLAP,
   compensate: number = MDX_COMPENSATE,
   windowSamples: number = MDX_CHUNK_SIZE,
+  /** Windows to have under way at once, so the CPU can prepare one while the GPU runs another. */
+  maxInFlight: number = 1,
 ): Promise<{ readonly left: Float32Array; readonly right: Float32Array }> {
   const mixLen = Math.min(left44k.length, right44k.length);
   if (mixLen === 0) {
@@ -663,11 +667,12 @@ export async function runMdxSegmented(
     starts.push(lastStart);
   }
 
-  for (const start of starts) {
-    const segL = mixL.subarray(start, start + windowSamples);
-    const segR = mixR.subarray(start, start + windowSamples);
-    const out = await runSegment(segL, segR);
-
+  const inFlight: { readonly start: number; readonly result: ReturnType<typeof runSegment> }[] = [];
+  const collectOldest = async (): Promise<void> => {
+    const oldest = inFlight.shift();
+    if (!oldest) return;
+    const { start } = oldest;
+    const out = await oldest.result;
     for (let j = 0; j < windowSamples; j++) {
       const w = fullWindow[j] ?? 1;
       const dst = start + j;
@@ -675,7 +680,17 @@ export async function runMdxSegmented(
       resultR[dst] = (resultR[dst] ?? 0) + (out.right[j] ?? 0) * w;
       divider[dst] = (divider[dst] ?? 0) + w;
     }
+  };
+  for (const start of starts) {
+    const segL = mixL.subarray(start, start + windowSamples);
+    const segR = mixR.subarray(start, start + windowSamples);
+    const result = runSegment(segL, segR);
+    // If an earlier window fails first, this one's failure has nobody waiting for it.
+    result.catch(() => undefined);
+    inFlight.push({ start, result });
+    if (inFlight.length >= maxInFlight) await collectOldest();
   }
+  while (inFlight.length > 0) await collectOldest();
 
   const vocL = new Float32Array(mixLen);
   const vocR = new Float32Array(mixLen);

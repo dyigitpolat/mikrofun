@@ -395,15 +395,15 @@ describe('running on phones — device detection and short model windows', () =>
     firefox: 'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0',
   };
   it.each([
-    ['iPhone Safari', ua.iphone, 5, true, false, 64],
-    ['iPhone Chrome', ua.iphoneChrome, 5, true, false, 64],
-    ['iPad posing as a Mac', ua.macSafari, 5, true, false, 64],
-    ['Mac Safari', ua.macSafari, 0, false, false, 256],
-    ['Mac Chrome', ua.macChrome, 0, false, true, 256],
-    ['Android Chrome', ua.android, 5, false, true, 64],
-    ['Firefox', ua.firefox, 0, false, true, 256],
-  ])('%s', (_name, userAgent, maxTouchPoints, isIos, canUseWebGpuRuntime, mdxFrames) => {
-    expect(detectDevice({ userAgent, maxTouchPoints })).toEqual({ isIos, canUseWebGpuRuntime, mdxFrames });
+    ['iPhone Safari', ua.iphone, 5, true, 'builtin', 64],
+    ['iPhone Chrome', ua.iphoneChrome, 5, true, 'builtin', 64],
+    ['iPad posing as a Mac', ua.macSafari, 5, true, 'builtin', 64],
+    ['Mac Safari', ua.macSafari, 0, false, 'builtin', 128],
+    ['Mac Chrome', ua.macChrome, 0, false, 'onnxruntime', 256],
+    ['Android Chrome', ua.android, 5, false, 'onnxruntime', 64],
+    ['Firefox', ua.firefox, 0, false, 'onnxruntime', 256],
+  ])('%s', (_name, userAgent, maxTouchPoints, isIos, gpuEngine, mdxFrames) => {
+    expect(detectDevice({ userAgent, maxTouchPoints })).toEqual({ isIos, gpuEngine, mdxFrames });
   });
 
   it('rewrites only the declared window length, and leaves an unexpected model alone', () => {
@@ -418,6 +418,29 @@ describe('running on phones — device detection and short model windows', () =>
     const before = other.slice();
     expect(setMdxModelFrames(other, 64)).toBe(256);
     expect(other).toEqual(before);
+  });
+
+  it('gives the same result with two windows under way, finishing in any order', async () => {
+    const samples = MDX_SAMPLE_RATE * 5;
+    const left = Float32Array.from({ length: samples }, (_, i) => Math.sin(i / 50));
+    const separate = async (maxInFlight: number) => {
+      let running = 0;
+      let mostRunning = 0;
+      let count = 0;
+      const out = await runMdxSegmented(left, left, async (l, r) => {
+        const index = count++;
+        mostRunning = Math.max(mostRunning, ++running);
+        await new Promise((resolve) => setTimeout(resolve, index % 2 === 0 ? 8 : 1));
+        running -= 1;
+        return { left: l.map((v) => v * (1 + index)), right: r.slice() };
+      }, 0.25, 1, mdxWindowSamples(MDX_SHORT_DIM_T), maxInFlight);
+      return { out, mostRunning };
+    };
+    const one = await separate(1);
+    const two = await separate(2);
+    expect(one.mostRunning).toBe(1);
+    expect(two.mostRunning).toBe(2);
+    expect(two.out).toEqual(one.out);
   });
 
   it('gets the original audio back through 64-frame windows', async () => {

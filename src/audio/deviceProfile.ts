@@ -4,13 +4,13 @@
  * (https://bugs.webkit.org/show_bug.cgi?id=304810), so those need a lighter setup.
  */
 
-import { MDX_DIM_T, MDX_SHORT_DIM_T } from './mdxStft';
+import { MDX_DIM_T, MDX_MEDIUM_DIM_T, MDX_SHORT_DIM_T } from './mdxStft';
 
 export interface DeviceProfile {
   /** iPhone or iPad, where every browser runs on WebKit under a hard per-tab memory limit. */
   readonly isIos: boolean;
-  /** Whether ONNX Runtime's WebGPU build is safe to load. */
-  readonly canUseWebGpuRuntime: boolean;
+  /** What runs the vocal model on the GPU: our own engine where ONNX Runtime's is not safe. */
+  readonly gpuEngine: 'onnxruntime' | 'builtin';
   /** Model window length in STFT frames; shorter windows need far less memory. */
   readonly mdxFrames: number;
 }
@@ -27,7 +27,7 @@ export function detectDevice(
   const isWebKit = isIos || (/AppleWebKit\//.test(ua) && !/Chrome\/|Chromium\//.test(ua));
   return {
     isIos,
-    canUseWebGpuRuntime: !isWebKit,
-    mdxFrames: isIos || isAndroid ? MDX_SHORT_DIM_T : MDX_DIM_T,
+    gpuEngine: isWebKit ? 'builtin' : 'onnxruntime',
+    mdxFrames: isIos || isAndroid ? MDX_SHORT_DIM_T : isWebKit ? MDX_MEDIUM_DIM_T : MDX_DIM_T,
   };
 }

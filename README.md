@@ -9,7 +9,7 @@ A clean, modular TypeScript + Vite 6 + Tailwind CSS v4 pure-browser karaoke appl
 
 Open **[https://dyigitpolat.github.io/mikrofun/](https://dyigitpolat.github.io/mikrofun/)** in any modern browser (Chrome, Edge, Firefox, or Safari).
 
-Vocal removal uses the GPU through WebGPU where the browser offers it. Without WebGPU (including on Safari, iPhone, and iPad, where it would exhaust the browser's memory) it still works, but on the CPU it can take several times longer than the song itself; the import bar shows the time left, and **Stop & Sing Now** lets you start with the part that is ready.
+Vocal removal uses the GPU through WebGPU where the browser offers it (on iPhone, iPad, and Mac Safari that means version 26 or newer). Without WebGPU it still works, but on the CPU it can take several times longer than the song itself; the import bar shows the time left, and **Stop & Sing Now** lets you start with the part that is ready.
 
 ## Quick Start
 
@@ -34,7 +34,7 @@ npm run preview     # Serve production build locally
 ## Module Layout
 
 - `src/types/karaoke.ts` — Shared strict TypeScript interfaces (zero `any`)
-- `src/audio/` — Media file reader/decoder, local & YouTube video backdrops, COLA Hann `StemBuilder`, Web Worker `ChunkSeparator`, `SongOpfsCache`, and `KaraokePlaybackEngine`
+- `src/audio/` — Media file reader/decoder, local & YouTube video backdrops, COLA Hann `StemBuilder`, Web Worker `ChunkSeparator`, `GpuUnet` (runs the vocal model in Safari without ONNX Runtime), `SongOpfsCache`, and `KaraokePlaybackEngine`
 - `src/lyrics/` — YouTube title cleaner, LRC/ELRC/`lyricsfile` parser, CORS LRCLIB + SponsorBlock client, Hangul/multilingual romanizer, bleed-adaptive VAD drift detector, and CTC Viterbi aligner
 - `src/pitch/` — McLeod Pitch Method (MPM), `AudioWorklet` live mic tracker, offline melody/note-bar extractor, and cosine pitch-scoring engine
 - `src/ui/` — 60 fps `PitchStageCanvas`, Apple Music Sing `LyricsOverlayController`, `SongImportController`, stage layout/bindings, modals, status formatters, and `AppController`

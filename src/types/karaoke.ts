@@ -123,6 +123,8 @@ export interface SeparatedChunk {
   readonly vocalMono16k: Float32Array;
   /** Model that produced this chunk. */
   readonly modelId: SeparationModelId;
+  /** What actually ran the model for this chunk (it can change if a GPU fails midway). */
+  readonly provider?: 'webgpu' | 'wasm';
   /** Wall-clock inference time for this chunk in milliseconds. */
   readonly inferenceMs: number;
 }

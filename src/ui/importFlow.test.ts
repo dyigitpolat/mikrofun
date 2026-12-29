@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CachedSongData, SongOpfsCache } from '../audio';
 import * as mediaFile from '../audio/mediaFile';
-import { ChunkSeparator } from '../audio/separator';
+import { ChunkSeparator, separateMidSideChunk } from '../audio/separator';
 import { FakeAudioBuffer, fakeStereo } from '../testing/fakeAudioBuffer';
 import type { LyricsTrack, SongMetadata } from '../types/karaoke';
 import { SongImportController, type ImportSnapshot, type SongImportCallbacks } from './importFlow';
@@ -205,7 +205,7 @@ describe('SongImportController', () => {
     });
     await controller.startFromFile(song);
     expect(callbacks.onSongPrepared).toHaveBeenCalledTimes(1);
-    expect(init.mock.calls[0]?.[0]).toMatchObject({ mdxFrames: 64, preferWebGpu: false });
+    expect(init.mock.calls[0]?.[0]).toMatchObject({ mdxFrames: 64, gpuEngine: 'builtin' });
     expect(loadedWhileSaving).toBe(false);
 
     // Cancelling frees it too, and the next song loads it again.
@@ -220,6 +220,35 @@ describe('SongImportController', () => {
     await controller.startFromFile(song);
     expect(callbacks.onToast).toHaveBeenLastCalledWith('out of memory', 'error');
     await vi.waitFor(() => expect(isLoaded()).toBe(false));
+  });
+
+  it('says when vocals are being removed slowly, and why', async () => {
+    mockDecodedSong(25);
+    const useEngine = (status: { executionProvider: 'webgpu' | 'wasm'; note?: string }, chunkProviders: ('webgpu' | 'wasm')[]) => {
+      const full = { initialized: true, activeModelId: 'mdx-voc-ft-webgpu' as const, isPreviewDsp: false, webgpuAvailable: true, ...status };
+      vi.spyOn(ChunkSeparator.prototype, 'init').mockResolvedValue(full);
+      vi.spyOn(ChunkSeparator.prototype, 'getStatus').mockReturnValue(full);
+      let index = 0;
+      vi.spyOn(ChunkSeparator.prototype, 'separate').mockImplementation(async (chunk) => ({
+        ...separateMidSideChunk(chunk),
+        provider: chunkProviders[index++] ?? chunkProviders.at(-1) ?? 'wasm',
+      }));
+    };
+    const warnings = async (): Promise<string[]> => {
+      const { controller, callbacks } = setup();
+      await controller.startFromFile(song);
+      expect(callbacks.onSongPrepared).toHaveBeenCalledTimes(1);
+      return callbacks.onToast.mock.calls.filter(([, tone]) => tone === 'warning').map(([text]) => text);
+    };
+
+    useEngine({ executionProvider: 'webgpu' }, ['webgpu']);
+    expect(await warnings()).toEqual([]);
+    useEngine({ executionProvider: 'wasm' }, ['wasm']);
+    expect(await warnings()).toEqual([expect.stringContaining('no GPU access')]);
+    useEngine({ executionProvider: 'wasm', note: 'shader broke' }, ['wasm']);
+    expect(await warnings()).toEqual([expect.stringContaining('(shader broke)')]);
+    useEngine({ executionProvider: 'webgpu' }, ['webgpu', 'wasm']);
+    expect(await warnings()).toEqual([expect.stringContaining('GPU stopped')]);
   });
 
   it('explains unreadable and overlong files instead of hanging', async () => {

@@ -41,6 +41,27 @@ function fakeOrt(build: 'webgpu build' | 'cpu build') {
 vi.mock('onnxruntime-web', () => fakeOrt('webgpu build'));
 vi.mock('onnxruntime-web/wasm', () => fakeOrt('cpu build'));
 
+/** What the built-in GPU engine should do next: `'ok'`, or fail to start or run. */
+const gpu = vi.hoisted(() => ({ log: [] as string[], startFails: 0, runFails: 0 }));
+vi.mock('./gpuUnet', () => ({
+  GpuUnet: {
+    create: async (_model: Uint8Array, bins: number, frames: number) => {
+      if (gpu.startFails-- > 0) {
+        gpu.log.push('start failed');
+        throw new Error('No GPU available.');
+      }
+      gpu.log.push(`started ${bins}x${frames}`);
+      return {
+        run: async (spectrogram: Float32Array) => {
+          if (gpu.runFails-- > 0) throw new Error('GPU stopped: lost');
+          return spectrogram;
+        },
+        destroy: () => void gpu.log.push('destroyed'),
+      };
+    },
+  },
+}));
+
 const scope = globalThis as unknown as {
   onmessage: (event: { data: SeparationWorkerRequest }) => void;
   postMessage: (message: SeparationWorkerResponse) => void;
@@ -67,6 +88,7 @@ describe('separation.worker.ts — runtime choice and fallback', () => {
     created.length = 0;
     released.length = 0;
     inputDims.length = 0;
+    Object.assign(gpu, { log: [], startFails: 0, runFails: 0 });
   });
 
   it('runs short windows on the CPU-only build when asked, as phones do', async () => {
@@ -112,5 +134,63 @@ describe('separation.worker.ts — runtime choice and fallback', () => {
     expect(created).toEqual(['webgpu on webgpu build', 'wasm on cpu build']);
     expect(inputDims[0]).toEqual([1, 4, MDX_DIM_F, MDX_DIM_T]);
     expect(released).toEqual(['wasm', 'webgpu']);
+  });
+
+  describe('with the built-in GPU engine, as in Safari', () => {
+    const init = (): Promise<SeparationWorkerResponse> =>
+      request({
+        type: 'init',
+        requestId: 1,
+        modelId: 'mdx-voc-ft-webgpu',
+        modelUrl: 'https://example.test/model.onnx',
+        preferWebGpu: true,
+        mdxFrames: 64,
+        gpuEngine: 'builtin',
+      });
+    const separate = async (): Promise<number> => {
+      const tone = Float32Array.from({ length: 44100 * 3 }, (_, i) => 0.5 * Math.sin(i / 10));
+      const out = await request({
+        type: 'separate',
+        requestId: 2,
+        chunk: { index: 0, startSec: 0, durationSec: 3, sampleRate: 44100, left: tone, right: tone },
+      });
+      if (out.type !== 'separated') throw new Error(`unexpected ${out.type}`);
+      // The fake GPU returns its input, so everything counts as vocals; the fake CPU returns silence.
+      return Math.max(...out.result.vocalLeft.subarray(44100, 46000));
+    };
+
+    it('never loads ONNX Runtime when the GPU works', async () => {
+      expect(await init()).toMatchObject({ executionProvider: 'webgpu', isPreviewDsp: false });
+      expect(await separate()).toBeCloseTo(0.5, 1);
+      expect(gpu.log).toEqual(['started 3072x64']);
+      expect(created).toEqual([]);
+    });
+
+    it('uses the CPU when the GPU cannot start', async () => {
+      gpu.startFails = 1;
+      expect(await init()).toMatchObject({
+        executionProvider: 'wasm',
+        isPreviewDsp: false,
+        note: 'No GPU available.',
+      });
+      await separate();
+      expect(created).toEqual(['wasm on cpu build']);
+      expect(inputDims[0]).toEqual([1, 4, MDX_DIM_F, 64]);
+    });
+
+    it('restarts a GPU that was taken away, and only then falls back to the CPU', async () => {
+      await init();
+      gpu.log.length = 0;
+      gpu.runFails = 1;
+      expect(await separate()).toBeCloseTo(0.5, 1);
+      expect(gpu.log).toEqual(['destroyed', 'started 3072x64']);
+      expect(created).toEqual([]);
+
+      gpu.log.length = 0;
+      gpu.runFails = 100;
+      expect(await separate()).toBe(0);
+      expect(gpu.log).toEqual(['destroyed', 'started 3072x64', 'destroyed']);
+      expect(created).toEqual(['wasm on cpu build']);
+    });
   });
 });

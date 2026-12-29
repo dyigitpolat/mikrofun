@@ -15,6 +15,8 @@ import type {
   SeparatedChunk,
   SeparationModelId,
 } from '../types/karaoke';
+import type { DeviceProfile } from './deviceProfile';
+import type { GpuUnet } from './gpuUnet';
 import { setMdxModelFrames } from './mdxModelPatch';
 import {
   DEFAULT_MDX_VOC_FT_URLS,
@@ -54,6 +56,8 @@ export type SeparationWorkerRequest =
       readonly preferWebGpu: boolean;
       /** Preferred MDX window length in STFT frames (default: 256). */
       readonly mdxFrames?: number;
+      /** Engine to use when `preferWebGpu` is set (default: ONNX Runtime). */
+      readonly gpuEngine?: DeviceProfile['gpuEngine'];
     }
   | {
       readonly type: 'separate';
@@ -130,6 +134,8 @@ let activeModelUrl: string | null = null;
 let activeProvider: 'webgpu' | 'wasm' = 'wasm';
 let activeMdxFrames = MDX_DIM_T;
 let ortSession: OrtSessionLike | null = null;
+/** Set instead of `ortSession` while our own GPU engine runs the MDX model. */
+let gpuModel: GpuUnet | null = null;
 let ortTensorCtor: (new (type: 'float32', data: Float32Array, dims: readonly number[]) => OrtTensorLike) | null = null;
 
 function formatMegabytes(bytes: number): string {
@@ -450,6 +456,8 @@ async function loadOrt(webGpu: boolean): Promise<typeof import('onnxruntime-web'
 }
 
 async function releaseSession(): Promise<void> {
+  gpuModel?.destroy();
+  gpuModel = null;
   if (!ortSession) {
     return;
   }
@@ -467,7 +475,8 @@ async function handleInit(
   modelId: SeparationModelId,
   modelUrl: string | undefined,
   preferWebGpu: boolean,
-  mdxFrames: number
+  mdxFrames: number,
+  gpuEngine: DeviceProfile['gpuEngine']
 ): Promise<void> {
   await releaseSession();
 
@@ -494,16 +503,9 @@ async function handleInit(
   }
 
   const modelBytes = await loadModelBytesWithCacheAndMirrors(requestId, modelUrl);
-  activeMdxFrames =
-    modelId === 'mdx-voc-ft-webgpu' && mdxFrames !== MDX_DIM_T
-      ? setMdxModelFrames(modelBytes, mdxFrames)
-      : MDX_DIM_T;
-  const ort = await loadOrt(preferWebGpu);
-
-  const providers: ('webgpu' | 'wasm')[] = preferWebGpu ? ['webgpu', 'wasm'] : ['wasm'];
   let chosenProvider: 'webgpu' | 'wasm' = 'wasm';
-
-  for (const provider of providers) {
+  let gpuProblem: string | undefined;
+  const announceCompiling = (provider: 'webgpu' | 'wasm'): void =>
     postInitProgress(requestId, {
       phase: 'compiling',
       loadedBytes: modelBytes.byteLength,
@@ -516,24 +518,45 @@ async function handleInit(
           : 'Initializing WASM vocal-removal model…',
     });
 
+  const isMdx = modelId === 'mdx-voc-ft-webgpu';
+  const useBuiltinGpu = preferWebGpu && gpuEngine === 'builtin';
+  if (useBuiltinGpu && isMdx) {
+    announceCompiling('webgpu');
     try {
-      const session = await ort.InferenceSession.create(modelBytes, {
-        executionProviders: [provider],
-      });
-      ortSession = session as unknown as OrtSessionLike;
-      ortTensorCtor = ort.Tensor as unknown as typeof ortTensorCtor;
-      activeModelId = modelId;
-      activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
-      chosenProvider = provider;
-      activeModelUrl = modelUrl;
-      activeProvider = provider;
-      break;
-    } catch {
-      if (provider === 'wasm') {
-        throw new Error(`Failed to initialize ONNX model '${modelId}' from ${modelUrl}.`);
+      await startGpuModel(modelBytes, mdxFrames);
+      chosenProvider = 'webgpu';
+    } catch (error) {
+      // The CPU still works, just slowly.
+      gpuProblem = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  if (!gpuModel) {
+    activeMdxFrames =
+      isMdx && mdxFrames !== MDX_DIM_T ? setMdxModelFrames(modelBytes, mdxFrames) : MDX_DIM_T;
+    const tryOrtGpu = preferWebGpu && !useBuiltinGpu;
+    const ort = await loadOrt(tryOrtGpu);
+    for (const provider of tryOrtGpu ? (['webgpu', 'wasm'] as const) : (['wasm'] as const)) {
+      announceCompiling(provider);
+      try {
+        const session = await ort.InferenceSession.create(modelBytes, {
+          executionProviders: [provider],
+        });
+        ortSession = session as unknown as OrtSessionLike;
+        ortTensorCtor = ort.Tensor as unknown as typeof ortTensorCtor;
+        activeOnnxArch = detectOnnxArchitecture(ortSession, modelId);
+        chosenProvider = provider;
+        break;
+      } catch {
+        if (provider === 'wasm') {
+          throw new Error(`Failed to initialize ONNX model '${modelId}' from ${modelUrl}.`);
+        }
       }
     }
   }
+  activeModelId = modelId;
+  activeModelUrl = modelUrl;
+  activeProvider = chosenProvider;
 
   const modelSize = modelBytes.byteLength;
   freeBuffer(modelBytes);
@@ -555,16 +578,49 @@ async function handleInit(
     activeModelId,
     executionProvider: chosenProvider,
     isPreviewDsp: false,
+    ...(gpuProblem !== undefined ? { note: gpuProblem } : {}),
   });
 }
 
-async function runMdxChunk(
+/** Load the MDX model into our own GPU engine. Leaves `modelBytes` untouched. */
+async function startGpuModel(modelBytes: Uint8Array, frames: number): Promise<void> {
+  const { GpuUnet } = await import('./gpuUnet');
+  gpuModel = await GpuUnet.create(modelBytes, MDX_DIM_F, frames);
+  activeMdxFrames = frames;
+  activeOnnxArch = 'mdx-4d';
+}
+
+/** Runs one MDX spectrogram window, `[4][frequencies][frames]` in and out. */
+type SpectrogramModel = (spectrogram: Float32Array) => Promise<Float32Array>;
+
+function ortSpectrogramModel(
   session: OrtSessionLike,
-  TensorCtor: new (type: 'float32', data: Float32Array, dims: readonly number[]) => OrtTensorLike,
+  TensorCtor: NonNullable<typeof ortTensorCtor>,
+  inputName: string,
+  outputName: string
+): SpectrogramModel {
+  return async (spectrogram) => {
+    const inputTensor = new TensorCtor('float32', spectrogram, [1, 4, MDX_DIM_F, activeMdxFrames]);
+    let rawOut: OrtTensorLike | undefined;
+    try {
+      const outputs = await session.run({ [inputName]: inputTensor });
+      rawOut = outputs[outputName];
+      if (!rawOut) {
+        throw new Error('MDX ONNX separation model returned an empty output map.');
+      }
+      return rawOut.data instanceof Float32Array ? rawOut.data.slice() : Float32Array.from(rawOut.data);
+    } finally {
+      inputTensor.dispose?.();
+      rawOut?.dispose?.();
+    }
+  };
+}
+
+async function runMdxChunk(
+  runModel: SpectrogramModel,
   chunk: AudioChunk,
   n: number,
-  inputName: string,
-  firstOutputName: string
+  maxInFlight: number
 ): Promise<{ readonly vocalLeft: Float32Array; readonly vocalRight: Float32Array }> {
   const srcLeft = chunk.left.subarray(0, n);
   const srcRight = chunk.right.subarray(0, n);
@@ -573,30 +629,16 @@ async function runMdxChunk(
       ? { left: srcLeft, right: srcRight }
       : resampleStereo(srcLeft, srcRight, chunk.sampleRate, MDX_SAMPLE_RATE);
 
+  const frames = activeMdxFrames;
   const voc44k = await runMdxSegmented(
     stereo44k.left,
     stereo44k.right,
-    async (segLeft, segRight) => {
-      const specIn = mdxStftForward(segLeft, segRight, true, activeMdxFrames);
-      const inputTensor = new TensorCtor('float32', specIn, [1, 4, MDX_DIM_F, activeMdxFrames]);
-      let rawOut: OrtTensorLike | undefined;
-      try {
-        const outputs = await session.run({ [inputName]: inputTensor });
-        rawOut = outputs[firstOutputName];
-        if (!rawOut) {
-          throw new Error('MDX ONNX separation model returned an empty output map.');
-        }
-        const outFloat =
-          rawOut.data instanceof Float32Array ? rawOut.data : Float32Array.from(rawOut.data);
-        return mdxStftInverse(outFloat, activeMdxFrames);
-      } finally {
-        inputTensor.dispose?.();
-        rawOut?.dispose?.();
-      }
-    },
+    async (segLeft, segRight) =>
+      mdxStftInverse(await runModel(mdxStftForward(segLeft, segRight, true, frames)), frames),
     MDX_DEFAULT_OVERLAP,
     MDX_COMPENSATE,
-    mdxWindowSamples(activeMdxFrames)
+    mdxWindowSamples(frames),
+    maxInFlight
   );
 
   if (chunk.sampleRate === MDX_SAMPLE_RATE && voc44k.left.length === n) {
@@ -653,8 +695,9 @@ async function runRoformerChunk(
 }
 
 /**
- * Separate a chunk, falling back once from WebGPU to WASM. Some browsers create a WebGPU session
- * without complaint and only fail when it first runs, which would otherwise lose the whole song.
+ * Separate a chunk, recovering if the GPU fails. Some browsers create a WebGPU session without
+ * complaint and only fail when it first runs, and phones take the GPU away from pages that were in
+ * the background. Our own engine gets one restart; after that the CPU takes over.
  */
 async function runOnnxChunkWithFallback(requestId: number, chunk: AudioChunk): Promise<SeparatedChunk> {
   try {
@@ -663,28 +706,48 @@ async function runOnnxChunkWithFallback(requestId: number, chunk: AudioChunk): P
     if (activeProvider !== 'webgpu' || !activeModelUrl) {
       throw error;
     }
-    const modelBytes = await loadModelBytesWithCacheAndMirrors(requestId, activeModelUrl);
-    if (activeMdxFrames !== MDX_DIM_T) {
-      setMdxModelFrames(modelBytes, activeMdxFrames);
-    }
-    const ort = await loadOrt(false);
-    await ortSession?.release().catch(() => undefined);
-    const session = await ort.InferenceSession.create(modelBytes, { executionProviders: ['wasm'] });
-    freeBuffer(modelBytes);
-    ortSession = session as unknown as OrtSessionLike;
-    ortTensorCtor = ort.Tensor as unknown as typeof ortTensorCtor;
-    activeProvider = 'wasm';
-    return runOnnxChunk(chunk);
   }
+
+  const frames = activeMdxFrames;
+  const arch = activeOnnxArch;
+  const wasBuiltin = gpuModel !== null;
+  const modelBytes = await loadModelBytesWithCacheAndMirrors(requestId, activeModelUrl);
+  await releaseSession().catch(() => undefined);
+
+  if (wasBuiltin) {
+    try {
+      await startGpuModel(modelBytes, frames);
+      const result = await runOnnxChunk(chunk);
+      freeBuffer(modelBytes);
+      return result;
+    } catch {
+      await releaseSession();
+    }
+  }
+
+  activeOnnxArch = arch;
+  activeMdxFrames = frames === MDX_DIM_T ? frames : setMdxModelFrames(modelBytes, frames);
+  const ort = await loadOrt(false);
+  const session = await ort.InferenceSession.create(modelBytes, { executionProviders: ['wasm'] });
+  freeBuffer(modelBytes);
+  ortSession = session as unknown as OrtSessionLike;
+  ortTensorCtor = ort.Tensor as unknown as typeof ortTensorCtor;
+  activeProvider = 'wasm';
+  return runOnnxChunk(chunk);
 }
 
 async function runOnnxChunk(chunk: AudioChunk): Promise<SeparatedChunk> {
+  const startMs = performance.now();
+  const n = Math.min(chunk.left.length, chunk.right.length);
+  if (gpuModel) {
+    const model = gpuModel;
+    const vocals = await runMdxChunk((spectrogram) => model.run(spectrogram), chunk, n, 2);
+    return toSeparatedChunk(chunk, n, vocals.vocalLeft, vocals.vocalRight, startMs);
+  }
   if (!ortSession || !ortTensorCtor) {
     return runMidSideDsp(chunk, 'dsp-midside');
   }
 
-  const startMs = performance.now();
-  const n = Math.min(chunk.left.length, chunk.right.length);
   const inputName = ortSession.inputNames[0];
   const firstOutputName = ortSession.outputNames[0];
   if (!inputName || !firstOutputName) {
@@ -695,7 +758,12 @@ async function runOnnxChunk(chunk: AudioChunk): Promise<SeparatedChunk> {
   let vocalRight: Float32Array;
 
   if (activeOnnxArch === 'mdx-4d') {
-    const res = await runMdxChunk(ortSession, ortTensorCtor, chunk, n, inputName, firstOutputName);
+    const res = await runMdxChunk(
+      ortSpectrogramModel(ortSession, ortTensorCtor, inputName, firstOutputName),
+      chunk,
+      n,
+      1
+    );
     vocalLeft = res.vocalLeft;
     vocalRight = res.vocalRight;
   } else if (activeOnnxArch === 'roformer-stft') {
@@ -725,6 +793,16 @@ async function runOnnxChunk(chunk: AudioChunk): Promise<SeparatedChunk> {
     }
   }
 
+  return toSeparatedChunk(chunk, n, vocalLeft, vocalRight, startMs);
+}
+
+function toSeparatedChunk(
+  chunk: AudioChunk,
+  n: number,
+  vocalLeft: Float32Array,
+  vocalRight: Float32Array,
+  startMs: number
+): SeparatedChunk {
   // Derive instrumental by phase-coherent subtraction (`mix - vocals`).
   const instrumentalLeft = new Float32Array(n);
   const instrumentalRight = new Float32Array(n);
@@ -745,6 +823,7 @@ async function runOnnxChunk(chunk: AudioChunk): Promise<SeparatedChunk> {
     vocalRight,
     vocalMono16k,
     modelId: activeModelId,
+    provider: activeProvider,
     inferenceMs: performance.now() - startMs,
   };
 }
@@ -759,10 +838,11 @@ workerScope.onmessage = (event: MessageEvent<SeparationWorkerRequest>) => {
           msg.modelId,
           msg.modelUrl,
           msg.preferWebGpu,
-          msg.mdxFrames ?? MDX_DIM_T
+          msg.mdxFrames ?? MDX_DIM_T,
+          msg.gpuEngine ?? 'onnxruntime'
         );
       } else if (msg.type === 'separate') {
-        const result = ortSession
+        const result = ortSession || gpuModel
           ? await runOnnxChunkWithFallback(msg.requestId, msg.chunk)
           : runMidSideDsp(msg.chunk, activeModelId);
         workerScope.postMessage(

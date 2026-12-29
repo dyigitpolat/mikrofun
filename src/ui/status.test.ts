@@ -152,6 +152,10 @@ describe('5-step pipeline order (1. AI Model -> 2. Lyrics -> 3. Read File -> 4. 
     );
     expect(separating.stageStep).toBe(4);
     expect(separating.message).toBe('Removing vocals · 1:52 / 4:25');
+    const onEngine = (provider: 'webgpu' | 'wasm') =>
+      deriveImportHudViewModel(makeSnapshot({ separatedSec: 5, totalDurationSec: 60, provider })).message;
+    expect(onEngine('webgpu')).toBe('Removing vocals on GPU · 0:05 / 1:00');
+    expect(onEngine('wasm')).toBe('Removing vocals on CPU · 0:05 / 1:00');
     expect(separating.progressPercent).toBe(42);
     expect(separating.indeterminate).toBe(false);
     expect(separating.statsText).toBe('42% done · Your file stays on this device');
