@@ -1,7 +1,12 @@
 /** Works out what song an uploaded file is and finds its lyrics. Used by `SongImportController`. */
 
 import type { MediaFileInfo } from '../audio';
-import { cleanYouTubeTitle, detectScriptLanguageHint, lookupLyrics } from '../lyrics';
+import {
+  cleanYouTubeTitle,
+  createManualLyricsTrack,
+  detectScriptLanguageHint,
+  lookupLyrics,
+} from '../lyrics';
 import type {
   LyricMatchCandidate,
   LyricMatchConfidence,
@@ -55,9 +60,20 @@ export function buildUploadedSongMetadata(
   };
 }
 
-/** Look up synced lyrics for a song by its artist, title, and exact duration. */
-export async function resolveSongLyrics(metadata: SongMetadata): Promise<ResolvedMetadataAndLyrics> {
-  const lookup = await lookupLyrics({
+/** Whether a track actually says anything (failed lookups produce an empty track). */
+export function hasLyricText(track: LyricsTrack | null | undefined): track is LyricsTrack {
+  return Boolean(track && (track.lines.length > 0 || track.plainLyrics.trim().length > 0));
+}
+
+/**
+ * Find the lyrics for a song: online by artist, title, and exact duration, or from the file's own
+ * tags (`embedded`) when those are the safer choice.
+ */
+export async function resolveSongLyrics(
+  metadata: SongMetadata,
+  embedded?: string,
+): Promise<ResolvedMetadataAndLyrics> {
+  const online = await lookupLyrics({
     artist: metadata.artist,
     title: metadata.title,
     durationSec: metadata.durationSec,
@@ -65,11 +81,15 @@ export async function resolveSongLyrics(metadata: SongMetadata): Promise<Resolve
     ...(metadata.channelName ? { youtubeChannel: metadata.channelName } : {}),
     ...(metadata.youtubeVideoId ? { youtubeVideoId: metadata.youtubeVideoId } : {}),
   });
-  const sampleText = lookup.track.lines.map((l) => l.text).join(' ') || metadata.title;
+  const own = embedded ? createManualLyricsTrack(embedded, metadata.durationSec) : null;
+  const useOwn =
+    hasLyricText(own) && online.confidence !== 'high' && (own.isSynced || !online.track.isSynced);
+  const lyrics = useOwn ? own : online.track;
+  const sampleText = lyrics.lines.map((l) => l.text).join(' ') || metadata.title;
   return {
     metadata: { ...metadata, language: detectScriptLanguageHint(sampleText) },
-    lyrics: lookup.track,
-    lyricConfidence: lookup.confidence,
-    lyricCandidates: lookup.candidates,
+    lyrics,
+    lyricConfidence: useOwn ? 'high' : online.confidence,
+    lyricCandidates: online.candidates,
   };
 }

@@ -27,6 +27,8 @@ export interface MediaFileInfo {
   readonly durationSec?: number;
   /** Small JPEG data URL of the embedded cover art, if any. */
   readonly coverUrl?: string;
+  /** Lyrics stored in the file's tags, timed (LRC) or plain. */
+  readonly lyrics?: string;
 }
 
 /** One separation window, in samples. */
@@ -99,6 +101,7 @@ export async function inspectMediaFile(file: File): Promise<MediaFileInfo> {
         ...(album ? { album } : {}),
         ...(durationSec > 0 ? { durationSec } : {}),
         ...(coverUrl ? { coverUrl } : {}),
+        ...(tags.lyrics?.trim() ? { lyrics: tags.lyrics.trim() } : {}),
       };
     });
   } catch {

@@ -277,6 +277,27 @@ export function cleanYouTubeTitle(
   return { artist, title };
 }
 
+/** Words that describe an upload rather than name a song. Only dropped once a full search fails. */
+const DESCRIPTION_WORDS_RE =
+  /(?<![\p{L}\p{N}])(?:official|video|clip|klip|audio|lyrics?|s[öo]zleri|karaoke|visuali[sz]er|live|canl[ıi]|konser|concert|performance|performans|session|version|remaster(?:ed)?|hd|hq|4k|full|eurovision(?:\s+song\s+contest)?|esc|(?:grand|semi)[\s-]*finals?|finals?|winner|(?:19|20)\d{2})(?![\p{L}\p{N}])/giu;
+const EMOJI_RE = /[\p{Extended_Pictographic}\p{Regional_Indicator}\u{FE0F}\u{200D}]/gu;
+const ANY_BRACKETS_RE = /[([{【（][^)\]}】）]*[)\]}】）]/g;
+
+/**
+ * Reduce a title (or artist) to its likely core: the first part that says more than "live", a year,
+ * or an event, without brackets or emoji. `"Deli - Türkiye 🇹🇷 - Grand Final - Eurovision 2008"`
+ * becomes `"Deli"`. Returns the input when nothing sensible would be left.
+ */
+export function coreTitle(text: string): string {
+  const parts = text
+    .replace(EMOJI_RE, ' ')
+    .replace(ANY_BRACKETS_RE, ' ')
+    .split(/\s+[-–—•·~]+\s+|\s*[|｜:]\s*/)
+    .map((part) => normalizeEdges(part.replace(DESCRIPTION_WORDS_RE, ' ')))
+    .filter((part) => /[\p{L}\p{N}]/u.test(part));
+  return parts[0] ?? text.trim();
+}
+
 function normalizeForSimilarity(text: string): string {
   const folded = foldToAscii(text);
   if (folded.length > 0) {

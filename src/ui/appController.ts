@@ -84,6 +84,7 @@ import {
   type BackgroundModelStatus,
 } from './statusFormatter';
 import { TutorialTourController, isTutorialSeen } from './tutorialTour';
+import { hasLyricText } from './songLookup';
 import { ScreenWakeLock } from './wakeLock';
 
 const VIDEO_SYNC_INTERVAL_MS = 250;
@@ -589,7 +590,23 @@ export class KaraokeAppController {
     this.refs.vocalEntryMarker.classList.add('hidden');
     this.showTrackDetails(metadata);
     if (!this.pendingPlainLyrics) {
-      this.applyLyricsTrack(lyrics, trackShouldAutoRomanize(lyrics, metadata.language));
+      const vocal = this.activeVocalMono16k;
+      // A saved song that had no lyrics is already loaded: time plain ones now, and keep the result.
+      const isLateFind = vocal !== null && hasLyricText(lyrics);
+      const track =
+        isLateFind && !lyrics.isSynced
+          ? autoSyncPlainLyricsToVocals(
+              lyrics.plainLyrics,
+              vocal.samples,
+              vocal.sampleRate,
+              this.activeDurationSec,
+            )
+          : lyrics;
+      this.applyLyricsTrack(track, trackShouldAutoRomanize(track, metadata.language));
+      if (isLateFind) {
+        this.refreshFastModeBarsForLyrics(track);
+        void this.persistActiveTrackLyrics(track);
+      }
     }
     this.evaluateActiveLyricsForSongDuration(songLengthSec(metadata));
   }

@@ -135,6 +135,25 @@ describe('SongImportController', () => {
     expect(partial.callbacks.onSongPrepared).toHaveBeenCalledTimes(1);
   });
 
+  it('looks again for lyrics when a saved song has none', async () => {
+    const stem = fakeStereo(10, SAMPLE_RATE, () => 0);
+    const saved = (lyrics: LyricsTrack): CachedSongData => ({
+      entry: {
+        cacheKey: 'k', modelId: 'dsp-midside', cachedAtMs: 0, totalBytes: 0, durationSec: 1, hasPitchBars: false, hasLyrics: false,
+        metadata: { id: 'x', title: 'T', artist: 'A', durationSec: 1 },
+      },
+      buffers: { instrumental: stem, vocals: stem },
+      lyrics,
+    });
+    const nothingFound: LyricsTrack = { ...FRESH_LYRICS, source: 'none', isSynced: false, lines: [], plainLyrics: '' };
+    for (const [lyrics, lookups] of [[nothingFound, 1], [FRESH_LYRICS, 0]] as const) {
+      const { controller, callbacks } = setup({ loadSong: vi.fn(async () => saved(lyrics)) });
+      await controller.loadFromCache('k');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(callbacks.onMetadataAndLyrics).toHaveBeenCalledTimes(lookups);
+    }
+  });
+
   it('never carries the previous song’s lyrics into the next one', async () => {
     mockDecodedSong(3);
     const { controller, callbacks } = setup();

@@ -19,7 +19,7 @@ import {
   parseLrc,
   parseLyricsfileYaml,
 } from './lrcParser';
-import { cleanYouTubeTitle, foldToAscii, stringSimilarity } from './titleCleaner';
+import { cleanYouTubeTitle, coreTitle, foldToAscii, stringSimilarity } from './titleCleaner';
 
 const LRCLIB_BASE_URL = 'https://lrclib.net';
 const SPONSORBLOCK_BASE_URL = 'https://sponsor.ajay.app';
@@ -712,6 +712,11 @@ function classifyMatchConfidence(
     return 'high';
   }
 
+  // Without a separate artist, the title may still spell out both, as in `Barış Manço Gülpembe`.
+  if (!artist && stringSimilarity(title, `${winner.artistName} ${winner.trackName}`) >= 0.9) {
+    return 'high';
+  }
+
   const titleSim = stringSimilarity(title, winner.trackName);
   const artistSim = artist ? stringSimilarity(artist, winner.artistName) : 0;
   const artistTokenBonus = artist ? computeArtistTokenOverlapBonus(artist, winner.artistName) : 0;
@@ -728,39 +733,68 @@ function classifyMatchConfidence(
   return hasStrongTitle && hasArtistMatch && !hasCloseCompetingArtist ? 'high' : 'ambiguous';
 }
 
-/**
- * Look up synced lyrics on LRCLIB (`/api/get` -> `/api/v2/search` -> `/api/search`)
- * and optionally fetch SponsorBlock `music_offtopic` intro offsets in parallel.
- *
- * Returns up to 5 deduplicated, ranked lyric-bearing `candidates` plus an honest
- * `confidence` rating (`'high' | 'ambiguous' | 'none'`) so the UI can ask the user
- * to confirm or pick a better version whenever a match is uncertain.
- *
- * Applies the **SponsorBlock double-shift guard**:
- * Crowd-sourced LRCLIB records for official music videos sometimes already bake the
- * MV intro into timestamps (e.g. first line at `35.99 s >= 23.09 s` SponsorBlock intro),
- * while other records attach unshifted album timestamps (`5.82 s < 74.94 s`) to an MV
- * duration. Skipping the shift whenever `firstLineSec >= sbIntroSec` avoids double-offsetting.
- */
-export async function lookupLyrics(
-  req: LookupRequest,
-  fetchFn: FetchLike = globalThis.fetch,
-): Promise<LookupResult> {
-  const startMs = performance.now();
-  const warnings: string[] = [];
+interface SongQuery {
+  readonly artist: string;
+  readonly title: string;
+}
 
-  let artist = (req.artist ?? '').trim();
-  let title = (req.title ?? '').trim();
-  if ((!artist || !title) && req.youtubeTitle) {
-    const cleaned = cleanYouTubeTitle(req.youtubeTitle, req.youtubeChannel);
-    artist = artist || cleaned.artist;
-    title = title || cleaned.title;
+interface FoundRecords {
+  readonly scoredRecords: readonly ScoredCandidateRecord[];
+  readonly matchStrategy: string;
+}
+
+/** Readings of an artist and title worth searching for, most literal first. */
+function songQueries(artist: string, title: string): readonly SongQuery[] {
+  const core = { artist: artist && coreTitle(artist), title: coreTitle(title) };
+  const queries: SongQuery[] = [{ artist, title }, core];
+  if (core.artist) {
+    // Some uploads are named `Song - Artist`.
+    queries.push({ artist: core.title, title: core.artist });
   }
+  const seen = new Set<string>();
+  return queries.filter((query) => {
+    const key = `${query.artist}|${query.title}`.toLowerCase();
+    return !seen.has(key) && Boolean(seen.add(key));
+  });
+}
 
-  const sbPromise: Promise<SponsorBlockIntroResult> = req.youtubeVideoId
-    ? fetchSponsorBlockIntro(req.youtubeVideoId, req.durationSec, fetchFn)
-    : Promise.resolve({ introOffsetMs: 0, midSkits: [] });
+/** Whether a record is plausibly the song asked for, rather than a loose text match. */
+function isLikelySong(record: LrclibCandidateRecord, { artist, title }: SongQuery): boolean {
+  const recordTitle = record.trackName ?? record.name ?? '';
+  const recordArtist = record.artistName ?? '';
+  if (!artist) {
+    return stringSimilarity(title, `${recordArtist} ${recordTitle}`) >= 0.75;
+  }
+  return (
+    stringSimilarity(title, recordTitle) >= 0.7 &&
+    (stringSimilarity(artist, recordArtist) >= 0.6 ||
+      computeArtistTokenOverlapBonus(artist, recordArtist) >= 0.15)
+  );
+}
 
+enum MatchQuality {
+  None,
+  /** Some loose text match. */
+  Loose,
+  /** The right song, but without timing. */
+  UntimedSong,
+  /** The right song with timed lyrics: no need to look further. */
+  TimedSong,
+}
+
+function rateMatch(record: LrclibCandidateRecord | undefined, query: SongQuery): MatchQuality {
+  if (!record) return MatchQuality.None;
+  if (!isLikelySong(record, query)) return MatchQuality.Loose;
+  return recordHasSyncedContent(record) ? MatchQuality.TimedSong : MatchQuality.UntimedSong;
+}
+
+/** Search LRCLIB for one artist/title reading, best match first. */
+async function findRecords(
+  { artist, title }: SongQuery,
+  durationSec: number | undefined,
+  fetchFn: FetchLike,
+  warnings: string[],
+): Promise<FoundRecords> {
   let scoredRecords: ScoredCandidateRecord[] = [];
   let exactUnsyncedFallback: LrclibCandidateRecord | null = null;
   let matchStrategy = 'not_found';
@@ -773,7 +807,7 @@ export async function lookupLyrics(
         {
           artist_name: artist,
           track_name: title,
-          duration: req.durationSec !== undefined ? Math.round(req.durationSec) : undefined,
+          duration: durationSec !== undefined ? Math.round(durationSec) : undefined,
         },
         fetchFn,
       );
@@ -782,7 +816,7 @@ export async function lookupLyrics(
           scoredRecords = [
             {
               record: exact,
-              score: scoreLrclibCandidate(exact, artist, title, req.durationSec),
+              score: scoreLrclibCandidate(exact, artist, title, durationSec),
             },
           ];
           matchStrategy = 'lrclib_get_exact';
@@ -811,7 +845,7 @@ export async function lookupLyrics(
         const rankedMeta = [...withLyrics]
           .map((rec) => ({
             rec,
-            score: scoreLrclibCandidate(rec, scoringArtist, title, req.durationSec, undefined, softHint),
+            score: scoreLrclibCandidate(rec, scoringArtist, title, durationSec, undefined, softHint),
           }))
           .sort((a, b) => b.score - a.score);
 
@@ -831,8 +865,8 @@ export async function lookupLyrics(
             const metaScore =
               meta.id !== undefined
                 ? (scoreById.get(meta.id) ??
-                  scoreLrclibCandidate(meta, scoringArtist, title, req.durationSec, undefined, softHint))
-                : scoreLrclibCandidate(meta, scoringArtist, title, req.durationSec, undefined, softHint);
+                  scoreLrclibCandidate(meta, scoringArtist, title, durationSec, undefined, softHint))
+                : scoreLrclibCandidate(meta, scoringArtist, title, durationSec, undefined, softHint);
 
             if (recordHasBodyContent(meta)) {
               return { record: meta, score: metaScore };
@@ -853,7 +887,7 @@ export async function lookupLyrics(
                 full,
                 scoringArtist,
                 title,
-                req.durationSec,
+                durationSec,
                 undefined,
                 softHint,
               );
@@ -898,7 +932,7 @@ export async function lookupLyrics(
         scoredRecords = [...withLyrics]
           .map((rec) => ({
             record: rec,
-            score: scoreLrclibCandidate(rec, scoringArtist, title, req.durationSec, undefined, softHint),
+            score: scoreLrclibCandidate(rec, scoringArtist, title, durationSec, undefined, softHint),
           }))
           .sort((a, b) => b.score - a.score);
         if (scoredRecords.length > 0) {
@@ -914,11 +948,63 @@ export async function lookupLyrics(
     scoredRecords = [
       {
         record: exactUnsyncedFallback,
-        score: scoreLrclibCandidate(exactUnsyncedFallback, artist, title, req.durationSec),
+        score: scoreLrclibCandidate(exactUnsyncedFallback, artist, title, durationSec),
       },
     ];
     matchStrategy = 'lrclib_get_exact';
   }
+
+  return { scoredRecords, matchStrategy };
+}
+
+/**
+ * Look up synced lyrics on LRCLIB (`/api/get` -> `/api/v2/search` -> `/api/search`)
+ * and optionally fetch SponsorBlock `music_offtopic` intro offsets in parallel.
+ *
+ * Returns up to 5 deduplicated, ranked lyric-bearing `candidates` plus an honest
+ * `confidence` rating (`'high' | 'ambiguous' | 'none'`) so the UI can ask the user
+ * to confirm or pick a better version whenever a match is uncertain.
+ *
+ * Applies the **SponsorBlock double-shift guard**:
+ * Crowd-sourced LRCLIB records for official music videos sometimes already bake the
+ * MV intro into timestamps (e.g. first line at `35.99 s >= 23.09 s` SponsorBlock intro),
+ * while other records attach unshifted album timestamps (`5.82 s < 74.94 s`) to an MV
+ * duration. Skipping the shift whenever `firstLineSec >= sbIntroSec` avoids double-offsetting.
+ */
+export async function lookupLyrics(
+  req: LookupRequest,
+  fetchFn: FetchLike = globalThis.fetch,
+): Promise<LookupResult> {
+  const startMs = performance.now();
+  const warnings: string[] = [];
+
+  let artist = (req.artist ?? '').trim();
+  let title = (req.title ?? '').trim();
+  if ((!artist || !title) && req.youtubeTitle) {
+    const cleaned = cleanYouTubeTitle(req.youtubeTitle, req.youtubeChannel);
+    artist = artist || cleaned.artist;
+    title = title || cleaned.title;
+  }
+
+  const sbPromise: Promise<SponsorBlockIntroResult> = req.youtubeVideoId
+    ? fetchSponsorBlockIntro(req.youtubeVideoId, req.durationSec, fetchFn)
+    : Promise.resolve({ introOffsetMs: 0, midSkits: [] });
+
+  // Try the song as named first, then progressively simpler readings of a cluttered title.
+  let found: FoundRecords = { scoredRecords: [], matchStrategy: 'not_found' };
+  let foundQuality = MatchQuality.None;
+  let query: SongQuery = { artist, title };
+  for (const candidate of songQueries(artist, title)) {
+    const result = await findRecords(candidate, req.durationSec, fetchFn, warnings);
+    const quality = rateMatch(result.scoredRecords[0]?.record, candidate);
+    if (quality > foundQuality) {
+      found = result;
+      foundQuality = quality;
+      query = candidate;
+    }
+    if (quality === MatchQuality.TimedSong) break;
+  }
+  const { scoredRecords, matchStrategy } = found;
 
   const sponsorBlock = await sbPromise;
   if (sponsorBlock.midSkits.length > 0) {
@@ -968,7 +1054,12 @@ export async function lookupLyrics(
     );
   }
 
-  let confidence = classifyMatchConfidence(matchStrategy, finalCandidates, artist, title);
+  let confidence = classifyMatchConfidence(
+    matchStrategy,
+    finalCandidates,
+    query.artist,
+    query.title,
+  );
   if (
     confidence === 'high' &&
     effectiveVideoDurationSec !== undefined &&

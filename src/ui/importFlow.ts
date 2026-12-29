@@ -55,7 +55,7 @@ import type {
   SongMetadata,
 } from '../types/karaoke';
 import { formatTime } from './formatters';
-import { buildUploadedSongMetadata, resolveSongLyrics } from './songLookup';
+import { buildUploadedSongMetadata, hasLyricText, resolveSongLyrics } from './songLookup';
 import {
   describeImportMessage,
   resolveImportStageStep,
@@ -306,7 +306,7 @@ export class SongImportController {
     this.activeMetadata = metadata;
     this.songDurationSec = song.duration;
     this.callbacks.onFileRead(metadata, info.hasVideo ? file : null);
-    const lyricsSettled = this.findLyrics(metadata, mySession);
+    const lyricsSettled = this.findLyrics(metadata, mySession, info.lyrics);
 
     await this.modelRelease;
     await this.ensureSeparatorInitialized(optionalOnnxModelUrl, true, mySession);
@@ -401,14 +401,18 @@ export class SongImportController {
       modelId,
       cached.video ?? null,
     );
-    if (!cached.lyrics) {
+    if (!hasLyricText(cached.lyrics)) {
       void this.findLyrics({ ...metadata, durationSec: metadata.fullDurationSec ?? durationSec }, mySession);
     }
   }
 
   /** Look up lyrics in the background; resolves once they arrive, fail, or take too long. */
-  private findLyrics(metadata: SongMetadata, mySession: number): Promise<void> {
-    const lookup = resolveSongLyrics(metadata)
+  private findLyrics(
+    metadata: SongMetadata,
+    mySession: number,
+    embedded?: string,
+  ): Promise<void> {
+    const lookup = resolveSongLyrics(metadata, embedded)
       .then((resolved) => {
         if (mySession !== this.sessionSeq) return;
         this.activeMetadata = resolved.metadata;

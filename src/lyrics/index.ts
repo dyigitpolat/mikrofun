@@ -10,6 +10,7 @@ export {
   cleanChannelName,
   cleanYouTubeTitle,
   foldToAscii,
+  coreTitle,
   stringSimilarity,
 } from './titleCleaner';
 
